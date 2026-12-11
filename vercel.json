@@ -1,0 +1,11 @@
+{
+  "installCommand": "npm install",
+  "rewrites": [
+    { "source": "/api/(health|assistant/.*|push|account/delete|referral|pledge-count|donor-aggregate)", "destination": "/api" }
+  ],
+  "functions": {
+    "api/index.js": {
+      "maxDuration": 60
+    }
+  }
+}

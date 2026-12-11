@@ -1,0 +1,2305 @@
+rules_version = '2';
+
+// Blood Link Firestore security rules.
+//
+// Collections:
+//   users/{uid}            - profile doc, id = auth uid
+//   users/{uid}/donations  - completed donation records (written by the
+//                            request owner on fulfilment)
+//   requests/{id}          - blood requests (ownerId = creator uid)
+//   requests/{id}/pledges  - donation pledges (doc id = pledger uid)
+//   donors/{id}            - donor entries (ownerId = owner uid)
+//   conversations/{id}     - chats (participantIds array)
+//   conversations/{id}/messages/{mid}
+//   notifications/{id}     - userId = recipient, requestOwnerId optional
+//   volunteers/{id}        - volunteer sign-ups
+//   settings/{doc}         - internal markers (only 'seeded' is used)
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function isSelf(uid) {
+      return signedIn() && request.auth.uid == uid;
+    }
+
+    // Admin flag lives ONLY on the caller's user doc and can be set
+    // manually in the Firebase console — client writes to `isAdmin`
+    // are blocked in the users match below, so this cannot be forged.
+    function isAdmin() {
+      return signedIn()
+          && get(/databases/$(database)/documents/users/$(request.auth.uid))
+              .data.get('isAdmin', false) == true;
+    }
+
+    // Conversation-map guards. participantNames is a display-label map
+    // keyed ONLY by the two participant uids with short string values —
+    // an unvalidated non-map/non-string used to crash the other side's
+    // inbox stream parser.
+    function convNamesOk(m, p0, p1) {
+      return m is map
+        && m.keys().hasOnly([p0, p1])
+        && m.size() <= 2
+        && (!m.keys().hasAny([p0])
+            || (m[p0] is string && m[p0].size() <= 100))
+        && (!m.keys().hasAny([p1])
+            || (m[p1] is string && m[p1].size() <= 100));
+    }
+
+    // NOTE: a stricter counterpart-name binding (label must equal the
+    // counterpart's real users/{uid}.name) was tried and REVERTED —
+    // legit callers pass display aliases that are NOT profile names
+    // (request contactName, bank/org titles, notification senderName),
+    // so the check denied real conversation creates/updates and broke
+    // chat previews. The shape check (convNamesOk) still prevents
+    // parser-crashing junk; display labels remain self-asserted.
+
+    // lastReadBy / blockedBy are per-participant marker maps: keys may
+    // only be the two participant uids, and a participant may only
+    // ADD/CHANGE/REMOVE THEIR OWN key — stamping the counterpart's key
+    // used to let one side hide the other's unread badge or forge a
+    // block marker. Values must match the old value unless the key
+    // belongs to the caller.
+    // List element cap helper: element [i] may be absent (short list) but
+    // when present must be a string within [maxSize]. Rules can't iterate
+    // lists, so callers unroll the indices up to the list's max size.
+    function listStrElemOk(list, i, maxSize) {
+      return list.size() <= i
+          || (list[i] is string && list[i].size() <= maxSize);
+    }
+    function tagListOk(v) {
+      return v is list && v.size() <= 10
+          && listStrElemOk(v, 0, 50) && listStrElemOk(v, 1, 50)
+          && listStrElemOk(v, 2, 50) && listStrElemOk(v, 3, 50)
+          && listStrElemOk(v, 4, 50) && listStrElemOk(v, 5, 50)
+          && listStrElemOk(v, 6, 50) && listStrElemOk(v, 7, 50)
+          && listStrElemOk(v, 8, 50) && listStrElemOk(v, 9, 50);
+    }
+    // Report photos must be Firebase Storage download URLs under this
+    // project's request_reports/ prefix — arbitrary URLs (tracking
+    // pixels, off-platform images) would render for every viewer of a
+    // world-readable request doc.
+    function reportImgUrlOk(s) {
+      return s is string && s.size() <= 1000 && (
+        s.matches('^https://firebasestorage\\.googleapis\\.com/v0/b/blood-link-5535e\\.firebasestorage\\.app/o/request_reports%2F.*')
+        || s.matches('^https://storage\\.googleapis\\.com/blood-link-5535e\\.firebasestorage\\.app/request_reports/.*'));
+    }
+    function reportImgElemOk(list, i) {
+      return list.size() <= i || reportImgUrlOk(list[i]);
+    }
+    function reportImgListOk(v) {
+      return v is list && v.size() <= 5
+          && reportImgElemOk(v, 0) && reportImgElemOk(v, 1)
+          && reportImgElemOk(v, 2) && reportImgElemOk(v, 3)
+          && reportImgElemOk(v, 4);
+    }
+
+    // Marker-map value check for convSelfBoundMapOk: 'ts' requires a
+    // Timestamp (lastReadBy), 'true' requires literal true (blockedBy) —
+    // a participant could otherwise store ~1MB junk under their own key.
+    function convMarkerValOk(v, kind) {
+      return kind == 'ts' ? v is timestamp : v == true;
+    }
+    function convSelfBoundMapOk(newMap, oldMap, p0, p1, kind) {
+      return newMap is map
+        && newMap.keys().hasOnly([p0, p1])
+        && oldMap is map
+        && (!newMap.keys().hasAny([p0])
+            || newMap[p0] == oldMap.get(p0, null)
+            || (p0 == request.auth.uid
+                && convMarkerValOk(newMap[p0], kind)))
+        && (!newMap.keys().hasAny([p1])
+            || newMap[p1] == oldMap.get(p1, null)
+            || (p1 == request.auth.uid
+                && convMarkerValOk(newMap[p1], kind)))
+        // Removing the counterpart's key is a change too - bind it.
+        && (!oldMap.keys().hasAny([p0])
+            || newMap.keys().hasAny([p0])
+            || p0 == request.auth.uid)
+        && (!oldMap.keys().hasAny([p1])
+            || newMap.keys().hasAny([p1])
+            || p1 == request.auth.uid);
+    }
+
+    // A non-owner may update ONLY `pledgedUnits` on a request, by exactly
+    // +/-1. +1 requires the caller's pledge doc to exist AND its
+    // single-use `countedAt` stamp to be absent — the client sets that
+    // stamp in the SAME batch as the increment, so the +1 cannot be
+    // replayed while the pledge persists. -1 requires the pledge to be
+    // gone AND a single-use `pledge_cancels` tombstone (created by the
+    // pledger BEFORE the pledge delete, consumed in the same batch as
+    // the decrement — it cannot be recreated once the pledge is gone,
+    // so the decrement cannot be replayed).
+    function pledgeCountUpdate(requestId) {
+      return request.resource.data.diff(resource.data).affectedKeys()
+          .hasOnly(['pledgedUnits'])
+        && request.resource.data.get('pledgedUnits', 0) is int
+        && resource.data.get('pledgedUnits', 0) is int
+        && (
+          (request.resource.data.get('pledgedUnits', 0)
+              == resource.data.get('pledgedUnits', 0) + 1
+            && exists(/databases/$(database)/documents/requests/$(requestId)/pledges/$(request.auth.uid))
+            && get(/databases/$(database)/documents/requests/$(requestId)/pledges/$(request.auth.uid)).data.get('countedAt', null) == null
+            // Single-use marker: the client commits pledge_counts/
+            // {requestId}_{uid} BEFORE the +1 and deletes it in the same
+            // batch. countedAt alone was client-stamped in that same
+            // batch, so rules could not verify the pairing — a modified
+            // client could replay +1 forever without ever stamping it.
+            // The marker's create rule requires countedAt==null, so once
+            // the stamp lands it can never be recreated.
+            && exists(/databases/$(database)/documents/pledge_counts/$(requestId + '_' + request.auth.uid))
+            // The +1 legitimately happens seconds after pledge creation;
+            // the age bound stops a re-pledge on a LEGACY pledge (one
+            // created before countedAt existed, already counted) from
+            // inflating the counter.
+            && get(/databases/$(database)/documents/requests/$(requestId)/pledges/$(request.auth.uid)).data.createdAt
+                > request.time - duration.value(1, 'h')
+            // The counter only matters while the request is live —
+            // counting a pledge on an already-fulfilled/closed request
+            // just inflates a dead number.
+            && get(/databases/$(database)/documents/requests/$(requestId)).data.get('status', 'open') == 'open')
+          || (request.resource.data.get('pledgedUnits', 0)
+              == resource.data.get('pledgedUnits', 0) - 1
+            // Never let the counter go negative — a -1 with no matching
+            // +1 (legacy drift, double-cancel) is rejected outright.
+            && request.resource.data.get('pledgedUnits', 0) >= 0
+            && !exists(/databases/$(database)/documents/requests/$(requestId)/pledges/$(request.auth.uid))
+            // counted:false tombstones mark pledges cancelled before
+            // their +1 committed — decrementing for them would drive
+            // the counter below the true pledge count. Legacy
+            // tombstones (no field) default to counted.
+            && get(/databases/$(database)/documents/pledge_cancels/$(requestId + '_' + request.auth.uid)).data.get('counted', true) != false
+            && exists(/databases/$(database)/documents/pledge_cancels/$(requestId + '_' + request.auth.uid))));
+    }
+
+    // True when the caller's pledge on [requestId] is (or will be)
+    // counted toward pledgedUnits: either countedAt is already stamped,
+    // or the pledge predates the 1-hour +1 window — legacy pledges were
+    // incremented by the pre-marker client without a countedAt stamp,
+    // and an uncounted pledge older than the window can never be +1'd
+    // (the +1 rule enforces the same age bound), so treating it as
+    // counted is the only consistent reading.
+    function pledgeEffectivelyCounted(requestId) {
+      return requestId is string
+        && get(/databases/$(database)/documents/requests/$(requestId)/pledges/$(request.auth.uid)).data.get('countedAt', null) != null
+        || (requestId is string
+            && get(/databases/$(database)/documents/requests/$(requestId)/pledges/$(request.auth.uid)).data.get('createdAt', request.time) is timestamp
+            && get(/databases/$(database)/documents/requests/$(requestId)/pledges/$(request.auth.uid)).data.get('createdAt', request.time)
+                < request.time - duration.value(1, 'h'));
+    }
+
+    // True when [requestId] is a FULFILLED request owned by the caller on
+    // which donor [donorUid] has a recorded donation written by the
+    // caller — the proof required before anyone may stamp donation
+    // aggregates onto that donor's public doc.
+    function donationStampVerified(donorUid, requestId) {
+      return requestId is string
+        && get(/databases/$(database)/documents/requests/$(requestId)).data.status == 'fulfilled'
+        && get(/databases/$(database)/documents/requests/$(requestId)).data.ownerId == request.auth.uid
+        && get(/databases/$(database)/documents/users/$(donorUid)/donations/$(requestId)).data.markedByUid == request.auth.uid
+        && get(/databases/$(database)/documents/users/$(donorUid)/donations/$(requestId)).data.donorUid == donorUid
+        // Exactly-once: the donation doc's aggregateCounted flag is
+        // flipped in the SAME transaction as the aggregate writes, so
+        // rules (which read committed state) see it unset on the first
+        // pass and set on every replay — alternating lastDonationRequestId
+        // between two requests can no longer inflate donationCount.
+        && get(/databases/$(database)/documents/users/$(donorUid)/donations/$(requestId)).data.get('aggregateCounted', false) != true;
+    }
+
+    // True when [requestId] is a FULFILLED request owned by the caller
+    // and a rating doc exists for this donor on it — the proof required
+    // before rating aggregates may be stamped onto a donor doc.
+    function ratingStampVerified(donorUid, requestId) {
+      return requestId is string
+        && get(/databases/$(database)/documents/requests/$(requestId)).data.status == 'fulfilled'
+        && get(/databases/$(database)/documents/requests/$(requestId)).data.ownerId == request.auth.uid
+        && exists(/databases/$(database)/documents/ratings/$(requestId + '_' + donorUid))
+        // Exactly-once via the rating doc's aggregateCounted flag —
+        // same anti-alternation-replay guard as donationStampVerified.
+        && get(/databases/$(database)/documents/ratings/$(requestId + '_' + donorUid)).data.get('aggregateCounted', false) != true;
+    }
+
+    // Notification recipient preference field, mirroring
+    // NotificationService.categoryOf: message→chat, campaign→campaigns,
+    // announcement→announcements, everything else→requests.
+    function notifPrefField(t) {
+      return t == 'message' ? 'notifyChat'
+          : t == 'campaign' ? 'notifyCampaigns'
+          : t == 'announcement' ? 'notifyAnnouncements'
+          : 'notifyRequests';
+    }
+
+    // Cross-user notification gate: the recipient must exist, must not
+    // have blocked the caller (or vice versa — a block in EITHER
+    // direction silences pushes, matching the client check), and must
+    // not have disabled this notification category. Without this a
+    // modified client could push phishing text to users who muted the
+    // category or blocked the sender.
+    function notifCrossOk(d) {
+      return d.userId is string
+        && d.userId != ''
+        && !exists(/databases/$(database)/documents/blocks/$(d.userId + '_' + request.auth.uid))
+        && !exists(/databases/$(database)/documents/blocks/$(request.auth.uid + '_' + d.userId))
+        && get(/databases/$(database)/documents/users/$(d.userId)).data
+            .get('notificationsEnabled', true) != false
+        && get(/databases/$(database)/documents/users/$(d.userId)).data
+            .get(notifPrefField(d.type), true) != false;
+    }
+
+    // ---- users ------------------------------------------------------------
+    // Any signed-in user can READ profiles (public fields power lists and
+    // Profile Details). Only the owner can create/update/delete their doc.
+    // Every field the app is allowed to write on a user doc. Updates are
+    // checked against the DIFF (not the whole doc) so legacy/extra keys
+    // already stored can never brick future writes; creates check the
+    // full key set.
+    function userWritableKeys() {
+      return ['name', 'bloodGroup', 'country', 'city', 'cityKey',
+          'gender', 'about', 'avatarUrl', 'donateBloodEnabled',
+          'notificationsEnabled', 'inviteCode', 'invitedCount',
+          'supplyScopeAll', 'createdAt', 'updatedAt',
+          'favourites', 'leaderboardOptIn', 'notifyRequests',
+          'notifyChat', 'notifyCampaigns', 'notifyAnnouncements',
+          'isAdmin'];
+    }
+
+    // PII fields (phone/email/DOB/emergency contacts/FCM tokens) must
+    // NEVER carry a value on the world-readable public doc — they live
+    // in users/{uid}/private/profile. A self-update may still touch
+    // them, but ONLY to clear them (the PII migration strips legacy
+    // values this way); writing a value is denied.
+    function userEditableKeys() {
+      return ['name', 'bloodGroup', 'country', 'city', 'cityKey',
+          'gender', 'about', 'avatarUrl', 'donateBloodEnabled',
+          'notificationsEnabled', 'inviteCode',
+          'invitedCount', 'supplyScopeAll', 'createdAt', 'updatedAt',
+          'favourites', 'leaderboardOptIn', 'notifyRequests',
+          'notifyChat', 'notifyCampaigns', 'notifyAnnouncements',
+          'isAdmin',
+          'email', 'mobile', 'dateOfBirth', 'emergencyPhone',
+          'emergencyContactName', 'fcmTokens'];
+    }
+
+    // Create-time caps mirroring userSelfEditCapsOk — on create the
+    // WHOLE doc is new, so every writable key gets the same type/size
+    // checks an update would enforce on a touched field. Referral
+    // fields must start empty: referredByUid/referralCounted are
+    // set-once via applyReferral AFTER creation, and letting a create
+    // assert them was a referral-forgery path.
+    function userCreateCapsOk() {
+      return (!('about' in request.resource.data)
+          || (request.resource.data.about is string
+              && request.resource.data.about.size() <= 2000))
+          && (!('avatarUrl' in request.resource.data)
+          || (request.resource.data.avatarUrl is string
+              && request.resource.data.avatarUrl.size() <= 500000))
+          && (!('bloodGroup' in request.resource.data)
+          || request.resource.data.bloodGroup == null
+          || (request.resource.data.bloodGroup is string
+              && request.resource.data.bloodGroup.size() <= 10))
+          && (!('city' in request.resource.data)
+          || request.resource.data.city == null
+          || (request.resource.data.city is string
+              && request.resource.data.city.size() <= 100))
+          && (!('cityKey' in request.resource.data)
+          || request.resource.data.cityKey == null
+          || (request.resource.data.cityKey is string
+              && request.resource.data.cityKey.size() <= 100))
+          && (!('country' in request.resource.data)
+          || request.resource.data.country == null
+          || (request.resource.data.country is string
+              && request.resource.data.country.size() <= 100))
+          && (!('gender' in request.resource.data)
+          || request.resource.data.gender == null
+          || (request.resource.data.gender is string
+              && request.resource.data.gender.size() <= 20))
+          && (!('inviteCode' in request.resource.data)
+          || request.resource.data.inviteCode == null
+          || (request.resource.data.inviteCode is string
+              && request.resource.data.inviteCode.size() <= 50))
+          && (!('favourites' in request.resource.data)
+          || request.resource.data.favourites == null
+          || (request.resource.data.favourites is list
+              && request.resource.data.favourites.size() <= 1000))
+          && request.resource.data.get('referredByUid', null) == null
+          && request.resource.data.get('referralCounted', null) == null
+          && request.resource.data.get('referralProof', null) == null
+          && request.resource.data.get('referralProofs', null) == null
+          && (!('donateBloodEnabled' in request.resource.data)
+          || request.resource.data.donateBloodEnabled is bool)
+          && (!('notificationsEnabled' in request.resource.data)
+          || request.resource.data.notificationsEnabled is bool)
+          && (!('supplyScopeAll' in request.resource.data)
+          || request.resource.data.supplyScopeAll is bool)
+          && (!('leaderboardOptIn' in request.resource.data)
+          || request.resource.data.leaderboardOptIn is bool)
+          && (!('notifyRequests' in request.resource.data)
+          || request.resource.data.notifyRequests is bool)
+          && (!('notifyChat' in request.resource.data)
+          || request.resource.data.notifyChat is bool)
+          && (!('notifyCampaigns' in request.resource.data)
+          || request.resource.data.notifyCampaigns is bool)
+          && (!('notifyAnnouncements' in request.resource.data)
+          || request.resource.data.notifyAnnouncements is bool)
+          && (!('createdAt' in request.resource.data)
+          || request.resource.data.createdAt is timestamp)
+          && (!('updatedAt' in request.resource.data)
+          || request.resource.data.updatedAt is timestamp);
+    }
+
+    // Every touched PII key must end up null/absent — clearing is the
+    // only permitted self-edit on those fields.
+    function userPiiClearedOnly() {
+      return (!request.resource.data.diff(resource.data).affectedKeys()
+              .hasAny(['email'])
+          || request.resource.data.get('email', null) == null)
+          && (!request.resource.data.diff(resource.data).affectedKeys()
+              .hasAny(['mobile'])
+          || request.resource.data.get('mobile', null) == null)
+          && (!request.resource.data.diff(resource.data).affectedKeys()
+              .hasAny(['dateOfBirth'])
+          || request.resource.data.get('dateOfBirth', null) == null)
+          && (!request.resource.data.diff(resource.data).affectedKeys()
+              .hasAny(['emergencyPhone'])
+          || request.resource.data.get('emergencyPhone', null) == null)
+          && (!request.resource.data.diff(resource.data).affectedKeys()
+              .hasAny(['emergencyContactName'])
+          || request.resource.data.get('emergencyContactName', null)
+              == null)
+          && (!request.resource.data.diff(resource.data).affectedKeys()
+              .hasAny(['fcmTokens'])
+          || request.resource.data.get('fcmTokens', null) == null);
+    }
+
+    // Value caps for fields a SELF-EDIT actually changed. Legacy docs may
+    // hold oversized values, so only touched keys are validated — same
+    // philosophy as the key-allowlist diff check (create validates the
+    // whole doc because there is no "before" state). Optional fields
+    // accept null/absent so the PII migration can strip them from the
+    // public doc (they move to users/{uid}/private/profile).
+    function userSelfEditCapsOk() {
+      return (!request.resource.data.diff(resource.data).affectedKeys()
+              .hasAny(['name'])
+          || (request.resource.data.name is string
+              && request.resource.data.name.size() <= 100))
+          && (!request.resource.data.diff(resource.data).affectedKeys()
+              .hasAny(['about'])
+          || request.resource.data.get('about', null) == null
+          || (request.resource.data.about is string
+              && request.resource.data.about.size() <= 2000))
+          && (!request.resource.data.diff(resource.data).affectedKeys()
+              .hasAny(['avatarUrl'])
+          || request.resource.data.get('avatarUrl', null) == null
+          || (request.resource.data.avatarUrl is string
+              && request.resource.data.avatarUrl.size() <= 500000))
+          && (!request.resource.data.diff(resource.data).affectedKeys()
+              .hasAny(['email'])
+          || request.resource.data.get('email', null) == null
+          || (request.resource.data.email is string
+              && request.resource.data.email.size() <= 200))
+          && (!request.resource.data.diff(resource.data).affectedKeys()
+              .hasAny(['mobile'])
+          || request.resource.data.get('mobile', null) == null
+          || (request.resource.data.mobile is string
+              && request.resource.data.mobile.size() <= 30))
+          && (!request.resource.data.diff(resource.data).affectedKeys()
+              .hasAny(['emergencyPhone'])
+          || request.resource.data.get('emergencyPhone', null) == null
+          || (request.resource.data.emergencyPhone is string
+              && request.resource.data.emergencyPhone.size() <= 30))
+          && (!request.resource.data.diff(resource.data).affectedKeys()
+              .hasAny(['emergencyContactName'])
+          || request.resource.data.get('emergencyContactName', null) == null
+          || (request.resource.data.emergencyContactName is string
+              && request.resource.data.emergencyContactName.size() <= 100))
+          && (!request.resource.data.diff(resource.data).affectedKeys()
+              .hasAny(['city'])
+          || request.resource.data.get('city', null) == null
+          || (request.resource.data.city is string
+              && request.resource.data.city.size() <= 100))
+          && (!request.resource.data.diff(resource.data).affectedKeys()
+              .hasAny(['cityKey'])
+          || request.resource.data.get('cityKey', null) == null
+          || (request.resource.data.cityKey is string
+              && request.resource.data.cityKey.size() <= 100))
+          && (!request.resource.data.diff(resource.data).affectedKeys()
+              .hasAny(['country'])
+          || request.resource.data.get('country', null) == null
+          || (request.resource.data.country is string
+              && request.resource.data.country.size() <= 100))
+          && (!request.resource.data.diff(resource.data).affectedKeys()
+              .hasAny(['inviteCode'])
+          || request.resource.data.get('inviteCode', null) == null
+          || (request.resource.data.inviteCode is string
+              && request.resource.data.inviteCode.size() <= 50))
+          && (!request.resource.data.diff(resource.data).affectedKeys()
+              .hasAny(['bloodGroup'])
+          || request.resource.data.bloodGroup == null
+          || (request.resource.data.bloodGroup is string
+              && request.resource.data.bloodGroup.size() <= 10))
+          && (!request.resource.data.diff(resource.data).affectedKeys()
+              .hasAny(['gender'])
+          || request.resource.data.get('gender', null) == null
+          || (request.resource.data.gender is string
+              && request.resource.data.gender.size() <= 20))
+          && (!request.resource.data.diff(resource.data).affectedKeys()
+              .hasAny(['referredByUid'])
+          || request.resource.data.get('referredByUid', null) == null
+          || (request.resource.data.referredByUid is string
+              && request.resource.data.referredByUid.size() <= 100))
+          && (!request.resource.data.diff(resource.data).affectedKeys()
+              .hasAny(['favourites'])
+          || request.resource.data.get('favourites', null) == null
+          || (request.resource.data.favourites is list
+              && request.resource.data.favourites.size() <= 1000))
+          // Bool + timestamp keys: without these a self-edit could write
+          // a STRING into donateBloodEnabled/notify* or a junk value
+          // into updatedAt — the caps above only covered string/list
+          // fields, so wrong types used to pass silently.
+          && (!request.resource.data.diff(resource.data).affectedKeys()
+              .hasAny(['donateBloodEnabled'])
+          || request.resource.data.get('donateBloodEnabled', null) == null
+          || request.resource.data.donateBloodEnabled is bool)
+          && (!request.resource.data.diff(resource.data).affectedKeys()
+              .hasAny(['notificationsEnabled'])
+          || request.resource.data.get('notificationsEnabled', null) == null
+          || request.resource.data.notificationsEnabled is bool)
+          && (!request.resource.data.diff(resource.data).affectedKeys()
+              .hasAny(['supplyScopeAll'])
+          || request.resource.data.get('supplyScopeAll', null) == null
+          || request.resource.data.supplyScopeAll is bool)
+          && (!request.resource.data.diff(resource.data).affectedKeys()
+              .hasAny(['leaderboardOptIn'])
+          || request.resource.data.get('leaderboardOptIn', null) == null
+          || request.resource.data.leaderboardOptIn is bool)
+          && (!request.resource.data.diff(resource.data).affectedKeys()
+              .hasAny(['notifyRequests'])
+          || request.resource.data.get('notifyRequests', null) == null
+          || request.resource.data.notifyRequests is bool)
+          && (!request.resource.data.diff(resource.data).affectedKeys()
+              .hasAny(['notifyChat'])
+          || request.resource.data.get('notifyChat', null) == null
+          || request.resource.data.notifyChat is bool)
+          && (!request.resource.data.diff(resource.data).affectedKeys()
+              .hasAny(['notifyCampaigns'])
+          || request.resource.data.get('notifyCampaigns', null) == null
+          || request.resource.data.notifyCampaigns is bool)
+          && (!request.resource.data.diff(resource.data).affectedKeys()
+              .hasAny(['notifyAnnouncements'])
+          || request.resource.data.get('notifyAnnouncements', null) == null
+          || request.resource.data.notifyAnnouncements is bool)
+          && (!request.resource.data.diff(resource.data).affectedKeys()
+              .hasAny(['createdAt'])
+          || request.resource.data.get('createdAt', null) == null
+          || request.resource.data.createdAt is timestamp)
+          && (!request.resource.data.diff(resource.data).affectedKeys()
+              .hasAny(['updatedAt'])
+          || request.resource.data.get('updatedAt', null) == null
+          || request.resource.data.updatedAt is timestamp);
+    }
+
+    match /users/{uid} {
+      allow read: if signedIn();
+      // isAdmin is console-managed only: a user may create their doc
+      // WITHOUT the flag and may never add/change/remove it client-side.
+      // Key allowlist + free-text caps keep junk fields out of a
+      // doc every signed-in user can read.
+      allow create: if isSelf(uid)
+          && request.resource.data.get('isAdmin', false) == false
+          && (!('invitedCount' in request.resource.data)
+              || request.resource.data.invitedCount == 0)
+          && request.resource.data.keys().hasOnly(userWritableKeys())
+          && (!('name' in request.resource.data)
+              || (request.resource.data.name is string
+                  && request.resource.data.name.size() <= 100))
+          && (!('about' in request.resource.data)
+              || (request.resource.data.about is string
+                  && request.resource.data.about.size() <= 2000))
+          && (!('avatarUrl' in request.resource.data)
+              || (request.resource.data.avatarUrl is string
+                  && request.resource.data.avatarUrl.size() <= 500000))
+          && (!('email' in request.resource.data)
+              || (request.resource.data.email is string
+                  && request.resource.data.email.size() <= 200))
+          && (!('mobile' in request.resource.data)
+              || (request.resource.data.mobile is string
+                  && request.resource.data.mobile.size() <= 30))
+          && userCreateCapsOk();
+      allow delete: if isSelf(uid);
+      allow update: if (isSelf(uid)
+          // Self-edits may touch anything EXCEPT admin flag, the
+          // referral counter/proof fields (invitedCount only grows via
+          // the +1 branch when someone else redeems this user's code),
+          // and only keys on the writable allowlist may CHANGE — with
+          // the same value caps create enforces on touched fields.
+          // inviteCode is PINNED: it is world-readable, so letting a
+          // user rewrite it let them claim a victim's public code and
+          // steal referral credit (the /referral endpoint resolves the
+          // code to whoever currently owns it). Set once at creation
+          // only — the deny below treats any CHANGE (incl. clearing)
+          // as forbidden; resubmitting the same value is fine because
+          // diff() only reports actually-changed keys.
+          && !request.resource.data.diff(resource.data).affectedKeys()
+              .hasAny(['isAdmin', 'invitedCount', 'inviteCode',
+                  'referralProof', 'referralProofs'])
+          && request.resource.data.diff(resource.data).affectedKeys()
+              .hasOnly(userEditableKeys())
+          // PII keys may only be CLEARED on the public doc — writing a
+          // value to email/mobile/DOB/emergency/fcmTokens is denied
+          // (they belong to the owner-only private subcollection).
+          && userPiiClearedOnly()
+          && userSelfEditCapsOk());
+      // Referral program (F16) is now SERVER-ONLY: POST /api/referral
+      // resolves inviteCode -> inviter with the admin SDK and writes
+      // referredByUid / invitedCount / referralProofs itself (admin
+      // bypasses rules). The old client-side +1 branch was forgeable —
+      // referredByUid was self-asserted, so anyone could credit
+      // arbitrary inviters — and is removed entirely.
+
+      // Completed donations. Readable only by the donor; written ONLY by
+      // the owner of a fulfilled request (verified against the request
+      // doc, so `markedByUid` cannot be forged for arbitrary requests).
+      match /donations/{donationId} {
+        // The fulfiller (request owner) must READ the donation doc
+        // inside recordFulfillment's idempotency transaction — before
+        // it exists (!exists branch) and after (markedByUid branch).
+        // Without this every fulfilment tx.get was PERMISSION_DENIED
+        // and no donation record could ever be created.
+        allow read: if isSelf(uid)
+            || !exists(/databases/$(database)/documents/users/$(uid)/donations/$(donationId))
+            || resource.data.markedByUid == request.auth.uid;
+        allow create: if signedIn()
+            && donationId == request.resource.data.requestId
+            && request.resource.data.donorUid == uid
+            && request.resource.data.markedByUid == request.auth.uid
+            // Field allowlist + caps — the fulfiller writes this doc, so
+            // without a key check they could stash arbitrary junk/PII on
+            // the donor's private history. Optional fields may be null
+            // (the client passes nullable hospital/bloodType/amount/city).
+            && request.resource.data.keys().hasOnly([
+                'requestId', 'requestTitle', 'hospitalName', 'bloodType',
+                'amount', 'city', 'donorUid', 'markedByUid', 'createdAt'])
+            && (!('requestTitle' in request.resource.data)
+                || (request.resource.data.requestTitle is string
+                    && request.resource.data.requestTitle.size() <= 200))
+            && (!('hospitalName' in request.resource.data)
+                || request.resource.data.hospitalName == null
+                || (request.resource.data.hospitalName is string
+                    && request.resource.data.hospitalName.size() <= 200))
+            && (!('bloodType' in request.resource.data)
+                || request.resource.data.bloodType == null
+                || (request.resource.data.bloodType is string
+                    && request.resource.data.bloodType.size() <= 10))
+            && (!('amount' in request.resource.data)
+                || request.resource.data.amount == null
+                || (request.resource.data.amount is string
+                    && request.resource.data.amount.size() <= 50))
+            && (!('city' in request.resource.data)
+                || request.resource.data.city == null
+                || (request.resource.data.city is string
+                    && request.resource.data.city.size() <= 100))
+            && (!('createdAt' in request.resource.data)
+                || request.resource.data.createdAt is timestamp)
+            && get(/databases/$(database)/documents/requests/$(request.resource.data.requestId)).data.ownerId == request.auth.uid
+            && get(/databases/$(database)/documents/requests/$(request.resource.data.requestId)).data.status == 'fulfilled'
+            // The donor must actually have PLEDGED on this request —
+            // otherwise fulfilments can be fabricated for arbitrary uids.
+            && exists(/databases/$(database)/documents/requests/$(request.resource.data.requestId)/pledges/$(uid))
+        // The fulfiller flips aggregateCounted in the same tx as the
+        // donor/leaderboard aggregate writes — one donation can only
+        // ever count once (update stays ownerless-deny otherwise).
+        allow update: if signedIn()
+            && resource.data.markedByUid == request.auth.uid
+            && request.resource.data.diff(resource.data).affectedKeys()
+                .hasOnly(['aggregateCounted'])
+            && resource.data.get('aggregateCounted', false) == false
+            && request.resource.data.aggregateCounted == true;
+        allow delete: if isSelf(uid);
+      }
+
+      // Private profile fields — mobile, email, DOB, emergency contacts,
+      // FCM tokens and referral internals. Owner-only; the public users
+      // doc above stays readable for directory/profile surfaces.
+      match /private/{docId} {
+        // Only the 'profile' doc exists — an arbitrary docId used to
+        // let the owner stash unbounded extra private docs.
+        allow read, delete: if isSelf(uid) && docId == 'profile';
+        allow create, update: if isSelf(uid) && docId == 'profile'
+            && request.resource.data.keys().hasOnly([
+                'mobile', 'email', 'dateOfBirth', 'emergencyPhone',
+                'emergencyContactName', 'fcmTokens', 'updatedAt'])
+            && (!('mobile' in request.resource.data)
+                || request.resource.data.mobile == null
+                || (request.resource.data.mobile is string
+                    && request.resource.data.mobile.size() <= 30))
+            && (!('email' in request.resource.data)
+                || request.resource.data.email == null
+                || (request.resource.data.email is string
+                    && request.resource.data.email.size() <= 200))
+            && (!('dateOfBirth' in request.resource.data)
+                || request.resource.data.dateOfBirth == null
+                || (request.resource.data.dateOfBirth is string
+                    && request.resource.data.dateOfBirth.size() <= 40))
+            && (!('emergencyPhone' in request.resource.data)
+                || request.resource.data.emergencyPhone == null
+                || (request.resource.data.emergencyPhone is string
+                    && request.resource.data.emergencyPhone.size() <= 30))
+            && (!('emergencyContactName' in request.resource.data)
+                || request.resource.data.emergencyContactName == null
+                || (request.resource.data.emergencyContactName is string
+                    && request.resource.data.emergencyContactName.size() <= 100))
+            && (!('fcmTokens' in request.resource.data)
+                || request.resource.data.fcmTokens is map
+                || request.resource.data.fcmTokens == null);
+      }
+    }
+
+    // ---- requests ---------------------------------------------------------
+    // Readable by every signed-in user. Create requires auth; update/delete
+    // require the owner uid stored on the document — except the narrow
+    // `pledgedUnits` +/-1 counter bump allowed to pledgers.
+    match /requests/{requestId} {
+      allow read: if signedIn();
+      // Payload caps mirror the messages pattern: .get() lets absent
+      // fields pass; any present free-text/URL field is bounded so a
+      // modified client cannot write oversized docs.
+      allow create: if signedIn()
+          // Ownership + lifecycle: only the creator may post, always as
+          // an open request with a zeroed pledge counter. The key
+          // allowlist keeps counters/lifecycle fields server-controlled.
+          && request.resource.data.ownerId == request.auth.uid
+          && request.resource.data.status == 'open'
+          && request.resource.data.keys().hasOnly([
+              'title', 'bloodType', 'amount', 'hospitalName',
+              'requestType', 'neededBy', 'city', 'contactName', 'phone',
+              'description', 'tags', 'ownerId', 'ownerName', 'status',
+              'urgency', 'isCampaign', 'campaignGoal', 'reportImageUrls',
+              'pledgedUnits', 'createdAt', 'cityKey'])
+          && (!('pledgedUnits' in request.resource.data)
+              || request.resource.data.pledgedUnits == 0)
+          && request.resource.data.title is string
+          && request.resource.data.title.size() > 0
+          && request.resource.data.title.size() <= 200
+          && request.resource.data.bloodType is string
+          && request.resource.data.bloodType.size() <= 10
+          && (!('amount' in request.resource.data)
+              || request.resource.data.amount == null
+              || (request.resource.data.amount is string
+                  && request.resource.data.amount.size() <= 50))
+          && (!('hospitalName' in request.resource.data)
+              || request.resource.data.hospitalName == null
+              || (request.resource.data.hospitalName is string
+                  && request.resource.data.hospitalName.size() <= 200))
+          && (!('requestType' in request.resource.data)
+              || request.resource.data.requestType == null
+              || request.resource.data.requestType in ['public', 'hospital'])
+          && (!('neededBy' in request.resource.data)
+              || request.resource.data.neededBy == null
+              || (request.resource.data.neededBy is timestamp
+                  // Sanity window: not before 2020, not >5 years out —
+                  // backdated/future-dated requests can't distort sort
+                  // or the past-due logic.
+                  && request.resource.data.neededBy
+                      > timestamp.date(2020, 1, 1)
+                  && request.resource.data.neededBy
+                      < request.time + duration.value(1826, 'd')))
+          && (!('createdAt' in request.resource.data)
+              || (request.resource.data.createdAt is timestamp
+                  && request.resource.data.createdAt
+                      > timestamp.date(2020, 1, 1)
+                  && request.resource.data.createdAt
+                      < request.time + duration.value(1, 'd')))
+          && (!('city' in request.resource.data)
+              || request.resource.data.city == null
+              || (request.resource.data.city is string
+                  && request.resource.data.city.size() <= 100))
+          && (!('cityKey' in request.resource.data)
+              || (request.resource.data.cityKey is string
+                  && request.resource.data.cityKey.size() <= 100))
+          && (!('contactName' in request.resource.data)
+              || request.resource.data.contactName == null
+              || (request.resource.data.contactName is string
+                  && request.resource.data.contactName.size() <= 100))
+          && (!('ownerName' in request.resource.data)
+              || request.resource.data.ownerName == null
+              || (request.resource.data.ownerName is string
+                  && request.resource.data.ownerName.size() <= 100))
+          && (!('phone' in request.resource.data)
+              || request.resource.data.phone == null
+              || (request.resource.data.phone is string
+                  && request.resource.data.phone.size() <= 30))
+          && (!('description' in request.resource.data)
+              || request.resource.data.description == null
+              || (request.resource.data.description is string
+                  && request.resource.data.description.size() <= 2000))
+          && (!('urgency' in request.resource.data)
+              || request.resource.data.urgency == null
+              || request.resource.data.urgency in ['normal', 'urgent'])
+          && (!('isCampaign' in request.resource.data)
+              || request.resource.data.isCampaign is bool)
+          && (!('campaignGoal' in request.resource.data)
+              || request.resource.data.campaignGoal == null
+              || (request.resource.data.campaignGoal is int
+                  && request.resource.data.campaignGoal > 0
+                  && request.resource.data.campaignGoal <= 100000))
+          && (!('tags' in request.resource.data)
+              || tagListOk(request.resource.data.tags))
+          && (!('reportImageUrls' in request.resource.data)
+              || reportImgListOk(request.resource.data.reportImageUrls));
+      // The owner may edit ONLY the mutable content/lifecycle fields —
+      // never ownership, creation time, the pledge counter
+      // (pledgedUnits is only writable through pledgeCountUpdate by
+      // pledgers), or arbitrary new keys. changedKeys() keeps legacy
+      // docs updatable: only fields the diff actually touches are
+      // validated, mirroring the create-time caps.
+      allow update: if signedIn() && (
+          (resource.data.ownerId == request.auth.uid
+              && request.resource.data.diff(resource.data).affectedKeys()
+                  .hasOnly(['title', 'bloodType', 'amount', 'hospitalName',
+                      'requestType', 'neededBy', 'city', 'contactName',
+                      'phone', 'description', 'tags', 'ownerName',
+                      'status', 'urgency', 'isCampaign', 'campaignGoal',
+                      'reportImageUrls', 'expiryNudgeSent',
+                      'collectedUnits', 'updatedAt', 'cityKey'])
+              && (!request.resource.data.diff(resource.data).affectedKeys()
+                      .hasAny(['status'])
+                  || request.resource.data.status in
+                      ['open', 'closed', 'fulfilled', 'expired'])
+              // A fulfilled request is terminal — the client forbids
+              // reopening it, and the rules must too (donations/
+              // ratings/thank-yous already reference it as done).
+              && !(resource.data.status == 'fulfilled'
+                  && request.resource.data.status == 'open')
+              && (!request.resource.data.diff(resource.data).affectedKeys()
+                      .hasAny(['collectedUnits'])
+                  || (request.resource.data.collectedUnits is int
+                      && request.resource.data.collectedUnits >= 0
+                      && request.resource.data.collectedUnits
+                          <= resource.data.get('pledgedUnits', 0) + 100))
+              && (!request.resource.data.diff(resource.data).affectedKeys()
+                      .hasAny(['title'])
+                  || (request.resource.data.title is string
+                      && request.resource.data.title.size() > 0
+                      && request.resource.data.title.size() <= 200))
+              && (!request.resource.data.diff(resource.data).affectedKeys()
+                      .hasAny(['bloodType'])
+                  || (request.resource.data.bloodType is string
+                      && request.resource.data.bloodType.size() <= 10))
+              && (!request.resource.data.diff(resource.data).affectedKeys()
+                      .hasAny(['amount'])
+                  || request.resource.data.amount == null
+                  || (request.resource.data.amount is string
+                      && request.resource.data.amount.size() <= 50))
+              && (!request.resource.data.diff(resource.data).affectedKeys()
+                      .hasAny(['hospitalName'])
+                  || request.resource.data.hospitalName == null
+                  || (request.resource.data.hospitalName is string
+                      && request.resource.data.hospitalName.size() <= 200))
+              && (!request.resource.data.diff(resource.data).affectedKeys()
+                      .hasAny(['requestType'])
+                  || request.resource.data.requestType == null
+                  || request.resource.data.requestType in
+                      ['public', 'hospital'])
+              && (!request.resource.data.diff(resource.data).affectedKeys()
+                      .hasAny(['neededBy'])
+                  || request.resource.data.neededBy == null
+                  || (request.resource.data.neededBy is timestamp
+                      && request.resource.data.neededBy
+                          > timestamp.date(2020, 1, 1)
+                      && request.resource.data.neededBy
+                          < request.time + duration.value(1826, 'd')))
+              && (!request.resource.data.diff(resource.data).affectedKeys()
+                      .hasAny(['city'])
+                  || request.resource.data.city == null
+                  || (request.resource.data.city is string
+                      && request.resource.data.city.size() <= 100))
+              && (!request.resource.data.diff(resource.data).affectedKeys()
+                      .hasAny(['cityKey'])
+                  || request.resource.data.cityKey == null
+                  || (request.resource.data.cityKey is string
+                      && request.resource.data.cityKey.size() <= 100))
+              && (!request.resource.data.diff(resource.data).affectedKeys()
+                      .hasAny(['contactName'])
+                  || request.resource.data.contactName == null
+                  || (request.resource.data.contactName is string
+                      && request.resource.data.contactName.size() <= 100))
+              && (!request.resource.data.diff(resource.data).affectedKeys()
+                      .hasAny(['phone'])
+                  || request.resource.data.phone == null
+                  || (request.resource.data.phone is string
+                      && request.resource.data.phone.size() <= 30))
+              && (!request.resource.data.diff(resource.data).affectedKeys()
+                      .hasAny(['description'])
+                  || request.resource.data.description == null
+                  || (request.resource.data.description is string
+                      && request.resource.data.description.size() <= 2000))
+              && (!request.resource.data.diff(resource.data).affectedKeys()
+                      .hasAny(['tags'])
+                  || tagListOk(request.resource.data.tags))
+              && (!request.resource.data.diff(resource.data).affectedKeys()
+                      .hasAny(['ownerName'])
+                  || request.resource.data.ownerName == null
+                  || (request.resource.data.ownerName is string
+                      && request.resource.data.ownerName.size() <= 100))
+              && (!request.resource.data.diff(resource.data).affectedKeys()
+                      .hasAny(['urgency'])
+                  || request.resource.data.urgency == null
+                  || request.resource.data.urgency in ['normal', 'urgent'])
+              && (!request.resource.data.diff(resource.data).affectedKeys()
+                      .hasAny(['isCampaign'])
+                  || request.resource.data.isCampaign is bool)
+              && (!request.resource.data.diff(resource.data).affectedKeys()
+                      .hasAny(['campaignGoal'])
+                  || request.resource.data.campaignGoal == null
+                  || (request.resource.data.campaignGoal is int
+                      && request.resource.data.campaignGoal > 0
+                      && request.resource.data.campaignGoal <= 100000))
+              && (!request.resource.data.diff(resource.data).affectedKeys()
+                      .hasAny(['reportImageUrls'])
+                  || reportImgListOk(request.resource.data.reportImageUrls))
+              && (!request.resource.data.diff(resource.data).affectedKeys()
+                      .hasAny(['expiryNudgeSent'])
+                  || request.resource.data.expiryNudgeSent is bool))
+          || pledgeCountUpdate(requestId));
+      allow delete: if signedIn()
+          && resource.data.ownerId == request.auth.uid;
+
+      // Donation pledges. Doc id = pledger uid => no double pledging.
+      // Only the pledger can create/delete their own pledge; pledges are
+      // never edited (cancel = delete + counter decrement).
+      match /pledges/{pledgeId} {
+        allow read: if signedIn();
+        allow create: if signedIn()
+            && pledgeId == request.auth.uid
+            && request.resource.data.uid == request.auth.uid
+            && request.resource.data.status == 'pending'
+            // Strict field allowlist — no forged arrived/onMyWay/
+            // countedAt or arbitrary junk fields at creation time.
+            && request.resource.data.keys().hasOnly(
+                ['uid', 'name', 'avatarUrl', 'status',
+                 'quizPassed', 'quizAt', 'createdAt'])
+            && (!('name' in request.resource.data)
+                || (request.resource.data.name is string
+                    && request.resource.data.name.size() <= 100))
+            && (!('avatarUrl' in request.resource.data)
+                || (request.resource.data.avatarUrl is string
+                    && request.resource.data.avatarUrl.size() <= 500000))
+            && (!('quizPassed' in request.resource.data)
+                || request.resource.data.quizPassed is bool)
+            && (!('quizAt' in request.resource.data)
+                || request.resource.data.quizAt == null
+                || request.resource.data.quizAt is timestamp)
+            // createdAt is REQUIRED: the pledgedUnits +1 rule bounds the
+            // repair window by pledge age — a missing timestamp would
+            // make the pledge permanently uncountable.
+            && request.resource.data.createdAt is timestamp
+            // A requester may never pledge on their own request.
+            && get(/databases/$(database)/documents/requests/$(requestId)).data.ownerId != request.auth.uid
+            && get(/databases/$(database)/documents/requests/$(requestId)).data.get('status', 'open') == 'open';
+        // T5: narrow updates only — the pledger toggles onMyWay fields,
+        // stamps countedAt once (paired with the pledgedUnits +1), the
+        // request owner stamps arrival fields. Nothing else.
+        allow update: if signedIn() && (
+            (pledgeId == request.auth.uid
+                && request.resource.data.diff(resource.data).affectedKeys()
+                    .hasOnly(['onMyWay', 'onMyWayAt'])
+                && request.resource.data.onMyWay is bool
+                && request.resource.data.onMyWayAt is timestamp
+                // "I'm on my way" is meaningless once the request is
+                // fulfilled/closed — the client checks this too, but
+                // rules are the real boundary.
+                && get(/databases/$(database)/documents/requests/$(requestId)).data.get('status', 'open') == 'open')
+            || (pledgeId == request.auth.uid
+                && !('countedAt' in resource.data)
+                && request.resource.data.diff(resource.data).affectedKeys()
+                    .hasOnly(['countedAt'])
+                && request.resource.data.countedAt is timestamp)
+            || (get(/databases/$(database)/documents/requests/$(requestId)).data.ownerId == request.auth.uid
+                && resource.data.get('arrived', false) == false
+                && request.resource.data.diff(resource.data).affectedKeys()
+                    .hasOnly(['arrived', 'arrivedAt'])
+                && request.resource.data.arrived is bool
+                && request.resource.data.arrivedAt is timestamp)
+            // T4.2: the owner may also clear onMyWay when the request is
+            // fulfilled or closed (same two-field shape as the pledger).
+            || (get(/databases/$(database)/documents/requests/$(requestId)).data.ownerId == request.auth.uid
+                && request.resource.data.diff(resource.data).affectedKeys()
+                    .hasOnly(['onMyWay', 'onMyWayAt'])
+                && request.resource.data.onMyWay is bool
+                && request.resource.data.onMyWayAt is timestamp));
+        // The pledger deletes their own pledge ONLY through the
+        // tombstone flow: a committed pledge_cancels/{requestId}_{uid}
+        // marker must exist, so every self-delete leaves a repair
+        // marker if the pledgedUnits -1 never commits (a bare delete
+        // used to inflate the counter with no repair path). The
+        // REQUEST OWNER may also delete pledges when deleting their
+        // whole request (the client clears the subcollection first so
+        // nothing orphans — the counter dies with the request anyway).
+        allow delete: if signedIn() && (
+            (pledgeId == request.auth.uid
+                && exists(/databases/$(database)/documents/pledge_cancels/$(requestId + '_' + request.auth.uid)))
+            || get(/databases/$(database)/documents/requests/$(requestId)).data.ownerId == request.auth.uid);
+      }
+    }
+
+    // ---- donors -----------------------------------------------------------
+    match /donors/{donorId} {
+      allow read: if signedIn();
+      // Owner-only create with a field allowlist: aggregate/badge fields
+      // (donationCount, verifiedDonor, ratingSum/Count, lastDonation*)
+      // are NEVER writable here — they only come from the verified
+      // fulfilment/rating update branches below.
+      // donorId == auth.uid binds the doc id — without it a user could
+      // mint unlimited public-directory docs under random ids (the
+      // client always uses the deterministic donors/{uid} id).
+      allow create: if signedIn()
+          && donorId == request.auth.uid
+          && request.resource.data.ownerId == request.auth.uid
+          && request.resource.data.keys().hasOnly([
+              'name', 'bloodGroup', 'phone', 'city', 'ownerId',
+              'available', 'availableDays', 'availableFrom',
+              'availableTo', 'createdAt', 'updatedAt'])
+          && (!('name' in request.resource.data)
+              || (request.resource.data.name is string
+                  && request.resource.data.name.size() <= 100))
+          && (!('bloodGroup' in request.resource.data)
+              || request.resource.data.bloodGroup == null
+              || (request.resource.data.bloodGroup is string
+                  && request.resource.data.bloodGroup.size() <= 10))
+          && (!('phone' in request.resource.data)
+              || request.resource.data.phone == null
+              || (request.resource.data.phone is string
+                  && request.resource.data.phone.size() <= 30))
+          && (!('city' in request.resource.data)
+              || request.resource.data.city == null
+              || (request.resource.data.city is string
+                  && request.resource.data.city.size() <= 100))
+          && (!('available' in request.resource.data)
+              || request.resource.data.available is bool)
+          && (!('availableDays' in request.resource.data)
+              || (request.resource.data.availableDays is list
+                  && request.resource.data.availableDays.size() <= 7))
+          && (!('availableFrom' in request.resource.data)
+              || request.resource.data.availableFrom == null
+              || (request.resource.data.availableFrom is string
+                  && request.resource.data.availableFrom.size() <= 10))
+          && (!('availableTo' in request.resource.data)
+              || request.resource.data.availableTo == null
+              || (request.resource.data.availableTo is string
+                  && request.resource.data.availableTo.size() <= 10));
+      allow update: if signedIn() && (
+          // Owner edits ONLY profile/schedule fields — never the
+          // aggregate counters (those need the verified branches).
+          (resource.data.ownerId == request.auth.uid
+              && request.resource.data.diff(resource.data).affectedKeys()
+                  .hasOnly(['name', 'bloodGroup', 'phone', 'city',
+                      'available', 'availableDays', 'availableFrom',
+                      'availableTo', 'updatedAt'])
+              // Per-field caps mirror the create rule — without them a
+              // modified client can merge ~1MB strings onto the PUBLIC,
+              // world-readable donors doc every client streams.
+              && (!request.resource.data.diff(resource.data).affectedKeys()
+                      .hasAny(['name'])
+                  || (request.resource.data.name is string
+                      && request.resource.data.name.size() <= 100))
+              && (!request.resource.data.diff(resource.data).affectedKeys()
+                      .hasAny(['bloodGroup'])
+                  || request.resource.data.bloodGroup == null
+                  || (request.resource.data.bloodGroup is string
+                      && request.resource.data.bloodGroup.size() <= 10))
+              && (!request.resource.data.diff(resource.data).affectedKeys()
+                      .hasAny(['phone'])
+                  || request.resource.data.phone == null
+                  || (request.resource.data.phone is string
+                      && request.resource.data.phone.size() <= 30))
+              && (!request.resource.data.diff(resource.data).affectedKeys()
+                      .hasAny(['city'])
+                  || request.resource.data.city == null
+                  || (request.resource.data.city is string
+                      && request.resource.data.city.size() <= 100))
+              && (!request.resource.data.diff(resource.data).affectedKeys()
+                      .hasAny(['available'])
+                  || request.resource.data.available is bool)
+              && (!request.resource.data.diff(resource.data).affectedKeys()
+                      .hasAny(['availableDays'])
+                  || (request.resource.data.availableDays is list
+                      && request.resource.data.availableDays.size() <= 7))
+              && (!request.resource.data.diff(resource.data).affectedKeys()
+                      .hasAny(['availableFrom'])
+                  || request.resource.data.availableFrom == null
+                  || (request.resource.data.availableFrom is string
+                      && request.resource.data.availableFrom.size() <= 10))
+              && (!request.resource.data.diff(resource.data).affectedKeys()
+                      .hasAny(['availableTo'])
+                  || request.resource.data.availableTo == null
+                  || (request.resource.data.availableTo is string
+                      && request.resource.data.availableTo.size() <= 10))
+              && (!request.resource.data.diff(resource.data).affectedKeys()
+                      .hasAny(['updatedAt'])
+                  || request.resource.data.updatedAt is timestamp))
+          // Fulfilment stamp (lastDonationAt/donationCount/
+          // verifiedDonor): the writer must own a FULFILLED request that
+          // recorded a donation for THIS donor — verified against the
+          // request + donation docs, and the counter may only go +1.
+          || (request.resource.data.diff(resource.data).affectedKeys()
+                  .hasOnly(['lastDonationAt', 'donationCount',
+                      'verifiedDonor', 'lastDonationRequestId'])
+              && request.resource.data.lastDonationAt is timestamp
+              && request.resource.data.donationCount is int
+              && request.resource.data.donationCount
+                  == resource.data.get('donationCount', 0) + 1
+              && request.resource.data.verifiedDonor == true
+              // Anti-replay: each stamp must reference a DIFFERENT
+              // request than the last one recorded — the same request
+              // cannot be counted twice in a row.
+              && request.resource.data.lastDonationRequestId
+                  != resource.data.get('lastDonationRequestId', '')
+              && donationStampVerified(resource.data.ownerId,
+                  request.resource.data.get('lastDonationRequestId', '')))
+          // T2 rating aggregate: same idea — bound to a real rating doc
+          // on a fulfilled request the caller owns. ratingSum grows by
+          // 1-5 (one rating's stars), ratingCount by exactly 1.
+          || (request.resource.data.diff(resource.data).affectedKeys()
+                  .hasOnly(['ratingSum', 'ratingCount', 'updatedAt',
+                      'lastRatingRequestId'])
+              && request.resource.data.ratingSum is int
+              && request.resource.data.ratingSum
+                  >= resource.data.get('ratingSum', 0)
+              // The delta must equal the ACTUAL stars of the rating
+              // being counted — previously any +1..+5 passed, letting a
+              // 1-star rating inflate the average as a 5-star one.
+              && request.resource.data.ratingSum
+                  == resource.data.get('ratingSum', 0)
+                      + get(/databases/$(database)/documents/ratings/$(request.resource.data.lastRatingRequestId + '_' + resource.data.ownerId)).data.stars
+              && request.resource.data.ratingCount is int
+              && request.resource.data.ratingCount
+                  == resource.data.get('ratingCount', 0) + 1
+              // Anti-replay: same guard as the donation stamp.
+              && request.resource.data.lastRatingRequestId
+                  != resource.data.get('lastRatingRequestId', '')
+              && ratingStampVerified(resource.data.ownerId,
+                  request.resource.data.get('lastRatingRequestId', ''))));
+      allow delete: if signedIn()
+          && resource.data.ownerId == request.auth.uid;
+    }
+
+    // ---- conversations + messages -----------------------------------------
+    // Only the two participants may read/write. participantIds is the array
+    // maintained by ChatService (sorted uids joined into the doc id).
+    match /conversations/{conversationId} {
+      // `get` must succeed for a not-yet-created conversation: ChatService
+      // checks existence before creating, and resource.data is null for a
+      // missing doc which would deny the read and break chat entirely.
+      allow get: if signedIn() && (
+          !exists(/databases/$(database)/documents/conversations/$(conversationId))
+          || request.auth.uid in resource.data.participantIds
+      );
+      allow list: if signedIn()
+          && request.auth.uid in resource.data.participantIds;
+      // T7: a blocked pair cannot start a NEW conversation. Block docs
+      // are directional ({blocker}_{blocked}); both orders are checked so
+      // either direction of the block rejects the create. Existing
+      // conversations are unaffected (this only gates `create`).
+      allow create: if signedIn()
+          && request.resource.data.keys().hasOnly([
+              'participantIds', 'participantNames', 'createdAt',
+              'lastMessage', 'lastMessageType', 'lastSenderId',
+              'lastMessageAt'])
+          && request.resource.data.participantIds is list
+          && request.resource.data.participantIds.size() == 2
+          // Elements must be strings — a crafted doc with a non-string
+          // id used to crash the counterpart's inbox parser
+          // (`id as String` inside the stream map).
+          && request.resource.data.participantIds[0] is string
+          && request.resource.data.participantIds[1] is string
+          && request.resource.data.participantIds[0]
+              != request.resource.data.participantIds[1]
+          && request.auth.uid in request.resource.data.participantIds
+          // participantNames must be a uid-keyed map of short strings —
+          // a junk shape used to crash the counterpart's inbox parser.
+          && (!('participantNames' in request.resource.data)
+              || convNamesOk(request.resource.data.participantNames,
+                  request.resource.data.participantIds[0],
+                  request.resource.data.participantIds[1]))
+          && !exists(/databases/$(database)/documents/blocks/$(request.resource.data.participantIds[0] + '_' + request.resource.data.participantIds[1]))
+          && !exists(/databases/$(database)/documents/blocks/$(request.resource.data.participantIds[1] + '_' + request.resource.data.participantIds[0]))
+          // Doc id is bound to the deterministic pair id the client
+          // always uses (c_<sortedUid1>_<sortedUid2>) — without it a
+          // modified client mints c_a_b_1, c_a_b_2... and floods the
+          // victim's inbox with duplicate threads from one sender.
+          && (conversationId == 'c_' + request.resource.data.participantIds[0] + '_' + request.resource.data.participantIds[1]
+              || conversationId == 'c_' + request.resource.data.participantIds[1] + '_' + request.resource.data.participantIds[0]);
+      // Updates may ONLY touch the live-conversation fields — nothing
+      // else (participantIds, createdAt) is mutable. participantNames IS
+      // updatable so a counterpart whose profile name resolved AFTER the
+      // first send can replace the 'User' placeholder (names are
+      // self-asserted display labels either way).
+      // `blockedBy` additionally gets a shape check: it must be a small
+      // map keyed ONLY by the two participant uids with literal `true`
+      // values — arbitrary junk or non-bool stamps are rejected.
+      allow update: if signedIn()
+          && request.auth.uid in resource.data.participantIds
+          && request.resource.data.diff(resource.data).affectedKeys()
+              .hasOnly(['lastMessage', 'lastMessageType',
+                  'lastSenderId', 'lastMessageAt', 'lastReadBy',
+                  'blockedBy', 'participantNames'])
+          // participantNames: uid-keyed map of short strings (display
+          // labels are self-asserted, but the SHAPE is enforced so a
+          // malformed value can't crash the counterpart's parser).
+          && (!request.resource.data.diff(resource.data).affectedKeys()
+                  .hasAny(['participantNames'])
+              || convNamesOk(request.resource.data.participantNames,
+                  resource.data.participantIds[0],
+                  resource.data.participantIds[1]))
+          // lastSenderId may only ever be the WRITER — a participant
+          // stamping the counterpart's uid makes the victim's inbox show
+          // a message the counterpart never sent (in-chat phishing).
+          && (!request.resource.data.diff(resource.data).affectedKeys()
+                  .hasAny(['lastSenderId'])
+              || request.resource.data.lastSenderId == request.auth.uid)
+          // lastMessage is a preview string — cap it like message text.
+          && (!request.resource.data.diff(resource.data).affectedKeys()
+                  .hasAny(['lastMessage'])
+              || (request.resource.data.lastMessage is string
+                  && request.resource.data.lastMessage.size() <= 500))
+          && (!request.resource.data.diff(resource.data).affectedKeys()
+                  .hasAny(['lastMessageType'])
+              || request.resource.data.lastMessageType
+                  in ['text', 'image', 'voice'])
+          // lastMessageAt drives inbox ordering — bound it near now so
+          // a far-future stamp cannot pin the conversation to the top.
+          && (!request.resource.data.diff(resource.data).affectedKeys()
+                  .hasAny(['lastMessageAt'])
+              || (request.resource.data.lastMessageAt is timestamp
+                  && request.resource.data.lastMessageAt
+                      > timestamp.date(2020, 1, 1)
+                  && request.resource.data.lastMessageAt
+                      < request.time + duration.value(1, 'd')))
+          // lastReadBy / blockedBy: per-participant marker maps — a
+          // participant may only touch THEIR OWN key (self-bound), so
+          // one side cannot mark the other read or forge/clear a block
+          // stamp. Values are otherwise unconstrained (timestamps /
+          // literal true are the only shapes the app writes).
+          && (!request.resource.data.diff(resource.data).affectedKeys()
+                  .hasAny(['lastReadBy'])
+              || convSelfBoundMapOk(request.resource.data.lastReadBy,
+                  resource.data.get('lastReadBy', {}),
+                  resource.data.participantIds[0],
+                  resource.data.participantIds[1], 'ts'))
+          && (!request.resource.data.diff(resource.data).affectedKeys()
+                  .hasAny(['blockedBy'])
+              || convSelfBoundMapOk(request.resource.data.blockedBy,
+                  resource.data.get('blockedBy', {}),
+                  resource.data.participantIds[0],
+                  resource.data.participantIds[1], 'true'));
+      // Participants may delete a conversation (inbox delete action).
+      allow delete: if signedIn()
+          && request.auth.uid in resource.data.participantIds;
+
+      match /messages/{messageId} {
+        // FAIL-CLOSED: messages are readable ONLY while the parent
+        // conversation exists and the reader is a participant. The old
+        // "parent missing + no tombstone" branch made orphaned messages
+        // (conversation deleted without a tombstone) readable by EVERY
+        // signed-in user. Orphaned messages are now unreadable to all —
+        // account deletion still purges the sender's own via the
+        // collectionGroup escape hatch below.
+        allow read: if signedIn()
+            && exists(/databases/$(database)/documents/conversations/$(conversationId))
+            && request.auth.uid in get(/databases/$(database)/documents/conversations/$(conversationId)).data.participantIds;
+        // Payload caps: .get() patterns let messages without a field pass;
+        // any present text/image/audio payload is bounded so a modified
+        // client cannot write near-1 MiB strings per message.
+        // T7: same block gate as conversation create — a blocked pair
+        // cannot exchange messages even in an existing conversation.
+        // participantIds come from the parent doc (sorted uids); both
+        // block-doc orders are checked like the conversation rule.
+        // Key allowlist: only the fields the app actually writes — no
+        // arbitrary keys (replyTo spoofing, injected metadata, etc.).
+        allow create: if signedIn()
+            && request.resource.data.keys().hasOnly([
+                'text', 'senderId', 'createdAt', 'type',
+                'imageBase64', 'audioBase64', 'durationMs'])
+            && request.resource.data.createdAt is timestamp
+            && request.resource.data.createdAt > timestamp.date(2020, 1, 1)
+            && request.resource.data.createdAt
+                < request.time + duration.value(1, 'd')
+            && (!('type' in request.resource.data)
+                || request.resource.data.type in ['text', 'image', 'voice'])
+            // Type/payload consistency: an image message must carry a
+            // string image payload, a voice message a string audio
+            // payload, a text message a string text body.
+            && (request.resource.data.get('type', 'text') != 'image'
+                || request.resource.data.imageBase64 is string)
+            && (request.resource.data.get('type', 'text') != 'voice'
+                || request.resource.data.audioBase64 is string)
+            && (request.resource.data.get('type', 'text') != 'text'
+                || request.resource.data.text is string)
+            && request.auth.uid in get(/databases/$(database)/documents/conversations/$(conversationId)).data.participantIds
+            && request.resource.data.senderId == request.auth.uid
+            && !exists(/databases/$(database)/documents/blocks/$(get(/databases/$(database)/documents/conversations/$(conversationId)).data.participantIds[0] + '_' + get(/databases/$(database)/documents/conversations/$(conversationId)).data.participantIds[1]))
+            && !exists(/databases/$(database)/documents/blocks/$(get(/databases/$(database)/documents/conversations/$(conversationId)).data.participantIds[1] + '_' + get(/databases/$(database)/documents/conversations/$(conversationId)).data.participantIds[0]))
+            && (!('text' in request.resource.data)
+                || (request.resource.data.text is string
+                    && request.resource.data.text.size() <= 4000))
+            && (!('imageBase64' in request.resource.data)
+                || (request.resource.data.imageBase64 is string
+                    && request.resource.data.imageBase64.size() <= 400000))
+            && (!('audioBase64' in request.resource.data)
+                || (request.resource.data.audioBase64 is string
+                    && request.resource.data.audioBase64.size() <= 800000))
+            && (!('durationMs' in request.resource.data)
+                || (request.resource.data.durationMs is int
+                    && request.resource.data.durationMs > 0
+                    && request.resource.data.durationMs <= 60000));
+        // Messages are append-only except the U3 "delete for me" marker:
+        // participants may only add keys under `deletedFor`.
+        allow update: if signedIn()
+            && request.auth.uid in get(/databases/$(database)/documents/conversations/$(conversationId)).data.participantIds
+            && request.resource.data.diff(resource.data).affectedKeys()
+                .hasOnly(['deletedFor'])
+            // deletedFor must be a map keyed ONLY by participant uids
+            // with literal true values — junk shapes are rejected.
+            && (!request.resource.data.diff(resource.data).affectedKeys()
+                    .hasAny(['deletedFor'])
+                || (request.resource.data.deletedFor is map
+                    && request.resource.data.deletedFor.keys().hasOnly(
+                        get(/databases/$(database)/documents/conversations/$(conversationId)).data.participantIds)
+                    // Values must be literal true — the app checks
+                    // `== true`, so junk values are rejected here too.
+                    && (!get(/databases/$(database)/documents/conversations/$(conversationId)).data.participantIds[0]
+                            in request.resource.data.deletedFor
+                        || request.resource.data.deletedFor[
+                            get(/databases/$(database)/documents/conversations/$(conversationId)).data.participantIds[0]] == true)
+                    && (!get(/databases/$(database)/documents/conversations/$(conversationId)).data.participantIds[1]
+                            in request.resource.data.deletedFor
+                        || request.resource.data.deletedFor[
+                            get(/databases/$(database)/documents/conversations/$(conversationId)).data.participantIds[1]] == true)
+                    // A participant may only stamp THEIR OWN uid — the
+                    // counterpart's key may persist only if it was
+                    // already stamped before this write. Otherwise one
+                    // side could hide the other's messages from them.
+                    && (!get(/databases/$(database)/documents/conversations/$(conversationId)).data.participantIds[0]
+                            in request.resource.data.deletedFor
+                        || get(/databases/$(database)/documents/conversations/$(conversationId)).data.participantIds[0]
+                            == request.auth.uid
+                        || (resource.data.get('deletedFor', {'_': true})
+                            is map
+                            && get(/databases/$(database)/documents/conversations/$(conversationId)).data.participantIds[0]
+                                in resource.data.deletedFor))
+                    && (!get(/databases/$(database)/documents/conversations/$(conversationId)).data.participantIds[1]
+                            in request.resource.data.deletedFor
+                        || get(/databases/$(database)/documents/conversations/$(conversationId)).data.participantIds[1]
+                            == request.auth.uid
+                        || (resource.data.get('deletedFor', {'_': true})
+                            is map
+                            && get(/databases/$(database)/documents/conversations/$(conversationId)).data.participantIds[1]
+                                in resource.data.deletedFor))));
+        // Hard delete is sender-only: a participant must not be able to
+        // erase the OTHER side's messages ("delete for me" uses the
+        // deletedFor update above instead).
+        allow delete: if signedIn()
+            && resource.data.senderId == request.auth.uid
+            && request.auth.uid in get(/databases/$(database)/documents/conversations/$(conversationId)).data.participantIds;
+      }
+    }
+
+    // ---- conversation deletion tombstones ---------------------------------
+    // Written by a participant BEFORE deleting a conversation: the
+    // messages read rule treats "parent missing + tombstone present" as
+    // deleted, so orphaned messages stop being world-readable. Create-
+    // only and permanent — a tombstone is tiny and deleting it would
+    // resurrect the leak.
+    match /conversation_tombstones/{conversationId} {
+      allow read: if false;
+      allow create: if signedIn()
+          && request.resource.data.keys().hasOnly(['userId', 'createdAt'])
+          && request.resource.data.userId == request.auth.uid
+          && exists(/databases/$(database)/documents/conversations/$(conversationId))
+          && request.auth.uid in get(/databases/$(database)/documents/conversations/$(conversationId)).data.participantIds;
+      allow update, delete: if false;
+    }
+
+    // ---- notifications ----------------------------------------------------
+    // Readable only by the target user. Any signed-in user may CREATE a
+    // notification for someone else (chat message, donation offer, request
+    // broadcast). Only the target user (or the request owner, for cleanup
+    // when their request is deleted) may update/delete.
+    match /notifications/{notificationId} {
+      // Recipient reads their own; the request owner may also read
+      // notifications about THEIR request so request deletion can clean
+      // them up for every recipient (delete rule already allows this).
+      allow read: if signedIn()
+          && (resource.data.userId == request.auth.uid
+              || resource.data.requestOwnerId == request.auth.uid);
+      // Free-text caps (title/body/senderName) — same pattern as
+      // messages. On top of that: a closed type list, `read` must start
+      // false, and the writer must be accountable — either they ARE the
+      // sender, the notification is for themselves, or they own the
+      // referenced request (verified against the request doc).
+      allow create: if signedIn()
+          // Key allowlist — every other collection enforces one; without
+          // it a writer could attach arbitrary junk fields (doc-size
+          // abuse) to a doc every signed-in user can target.
+          && request.resource.data.keys().hasOnly([
+              'userId', 'type', 'title', 'body', 'subtitle',
+              'senderId', 'senderName', 'conversationId', 'requestId',
+              'requestOwnerId', 'watchId', 'messageId', 'createdAt',
+              'read'])
+          // createdAt drives inbox ordering — bound it near now so a
+          // year-3000 stamp cannot pin a notification to the top (or a
+          // 1970 stamp bury it).
+          && (!('createdAt' in request.resource.data)
+              || (request.resource.data.createdAt is timestamp
+                  && request.resource.data.createdAt
+                      > timestamp.date(2020, 1, 1)
+                  && request.resource.data.createdAt
+                      < request.time + duration.value(1, 'd')))
+          && request.resource.data.userId is string
+          && request.resource.data.type in [
+              'message', 'request', 'campaign', 'fulfilled',
+              'request-closed', 'expiry', 'watch', 'donate-offer',
+              'favourite', 'announcement', 'info']
+          && (!('read' in request.resource.data)
+              || request.resource.data.read == false)
+          && (!('senderId' in request.resource.data)
+              || request.resource.data.senderId == null
+              || request.resource.data.senderId == request.auth.uid)
+          && (!('requestOwnerId' in request.resource.data)
+              || request.resource.data.requestOwnerId == null
+              || request.resource.data.requestOwnerId == request.auth.uid)
+          && (!('title' in request.resource.data)
+              || (request.resource.data.title is string
+                  && request.resource.data.title.size() <= 200))
+          && (!('body' in request.resource.data)
+              || (request.resource.data.body is string
+                  && request.resource.data.body.size() <= 1000))
+          && (!('subtitle' in request.resource.data)
+              || request.resource.data.subtitle == null
+              || (request.resource.data.subtitle is string
+                  && request.resource.data.subtitle.size() <= 200))
+          && (!('senderName' in request.resource.data)
+              || request.resource.data.senderName == null
+              || (request.resource.data.senderName is string
+                  && request.resource.data.senderName.size() <= 100))
+          && (!('conversationId' in request.resource.data)
+              || request.resource.data.conversationId == null
+              || (request.resource.data.conversationId is string
+                  && request.resource.data.conversationId.size() <= 200))
+          && (!('requestId' in request.resource.data)
+              || request.resource.data.requestId == null
+              || (request.resource.data.requestId is string
+                  && request.resource.data.requestId.size() <= 100))
+          && (!('watchId' in request.resource.data)
+              || request.resource.data.watchId == null
+              || (request.resource.data.watchId is string
+                  && request.resource.data.watchId.size() <= 200))
+          && (!('messageId' in request.resource.data)
+              || request.resource.data.messageId == null
+              || (request.resource.data.messageId is string
+                  && request.resource.data.messageId.size() <= 200))
+          // Accountability: senderId==auth alone used to let anyone
+          // notify ANY user (spam/phishing). Each cross-user type now
+          // requires a verifiable relation:
+          //  - 'message': both parties must be participants of the cited
+          //    conversation;
+          //  - 'donate-offer': the caller must have a REAL pledge on the
+          //    cited request AND the recipient must own that request;
+          //  - 'favourite': the caller's own favourites list must
+          //    actually contain the recipient;
+          //  - 'fulfilled'/'request-closed': the recipient must have a
+          //    REAL pledge on the cited request (owner-side lifecycle
+          //    notices only ever go to pledgers);
+          //  - 'request'/'campaign' broadcasts: recipient's user doc
+          //    cityKey must equal the request's cityKey (the client
+          //    broadcast only targets same-city users — raw city
+          //    spellings differ across Arabic/English aliases, which is
+          //    why the normalized key exists);
+          //  - 'watch': the notification must cite a REAL watch doc
+          //    owned by the recipient (watchId field);
+          //  - 'expiry'/'info' are owner/self notices — covered by the
+          //    userId==auth branch, so they are NOT in this list;
+          //  - self-notifications (userId==auth) always allowed;
+          //  - 'announcement' is admin/console-only.
+          && (request.resource.data.userId == request.auth.uid
+              || (notifCrossOk(request.resource.data)
+                  && ((request.resource.data.type == 'message'
+                  && request.resource.data.conversationId is string
+                  && request.auth.uid in get(/databases/$(database)/documents/conversations/$(request.resource.data.conversationId)).data.participantIds
+                  && request.resource.data.userId in get(/databases/$(database)/documents/conversations/$(request.resource.data.conversationId)).data.participantIds
+                  // The sender must be the writer, and the doc id is
+                  // bound to ONE REAL message — the cited message doc
+                  // must exist in the conversation and be authored by
+                  // the caller. Every message gets its own inbox entry;
+                  // fake message notifications are impossible.
+                  && request.resource.data.senderId == request.auth.uid
+                  && request.resource.data.messageId is string
+                  && notificationId == 'message_'
+                      + request.resource.data.conversationId + '_'
+                      + request.auth.uid + '_'
+                      + request.resource.data.messageId
+                  && exists(/databases/$(database)/documents/conversations/$(request.resource.data.conversationId)/messages/$(request.resource.data.messageId))
+                  && get(/databases/$(database)/documents/conversations/$(request.resource.data.conversationId)/messages/$(request.resource.data.messageId)).data.senderId
+                      == request.auth.uid)
+              || (request.resource.data.type == 'donate-offer'
+                  && request.resource.data.requestId is string
+                  // Doc id is bound to the deterministic dedupe pattern
+                  // the client uses — without it a pledger could mint
+                  // unlimited fake offer docs (in-app spam/phishing).
+                  && notificationId == 'donate-offer_'
+                      + request.auth.uid + '_'
+                      + request.resource.data.userId + '_'
+                      + request.resource.data.requestId
+                  && get(/databases/$(database)/documents/requests/$(request.resource.data.requestId)).data.ownerId
+                      == request.resource.data.userId
+                  && get(/databases/$(database)/documents/requests/$(request.resource.data.requestId)).data.get('status', 'open') == 'open'
+                  && exists(/databases/$(database)/documents/requests/$(request.resource.data.requestId)/pledges/$(request.auth.uid)))
+              || (request.resource.data.type == 'favourite'
+                  && request.resource.data.get('senderId', null)
+                      == request.auth.uid
+                  && request.resource.data.userId is string
+                  // requestId MUST be absent — without this a sender
+                  // could append arbitrary suffixes (_1, _2, ...) to
+                  // mint unlimited favourite docs (spam/phishing).
+                  && request.resource.data.get('requestId', null) == null
+                  // Same deterministic-id binding (requestId is unused
+                  // for favourites — normalize absent/null to '').
+                  && notificationId == 'favourite_'
+                      + request.auth.uid + '_'
+                      + request.resource.data.userId + '_'
+                      + (request.resource.data.get('requestId', null) == null
+                          ? '' : request.resource.data.requestId)
+                  && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('favourites', []).hasAny([request.resource.data.userId]))
+              || (request.resource.data.type in ['fulfilled', 'request-closed']
+                  && request.resource.data.get('requestOwnerId', null)
+                      == request.auth.uid
+                  && request.resource.data.get('requestId', null)
+                      is string
+                  && get(/databases/$(database)/documents/requests/$(request.resource.data.requestId)).data.ownerId
+                      == request.auth.uid
+                  && request.resource.data.userId is string
+                  && exists(/databases/$(database)/documents/requests/$(request.resource.data.requestId)/pledges/$(request.resource.data.userId))
+                  // One lifecycle notice per (request, pledger) — the
+                  // doc id is bound so fulfilled/closed events can't be
+                  // replayed into spam.
+                  && notificationId == request.resource.data.type + '_'
+                      + request.resource.data.requestId + '_'
+                      + request.resource.data.userId)
+              || (request.resource.data.type in ['request', 'campaign']
+                  && request.resource.data.get('requestOwnerId', null)
+                      == request.auth.uid
+                  && request.resource.data.get('requestId', null)
+                      is string
+                  && get(/databases/$(database)/documents/requests/$(request.resource.data.requestId)).data.ownerId
+                      == request.auth.uid
+                  // Broadcasts only make sense for a LIVE request — a
+                  // closed/fulfilled request can't mint new alerts.
+                  && get(/databases/$(database)/documents/requests/$(request.resource.data.requestId)).data.get('status', 'open') == 'open'
+                  && request.resource.data.userId is string
+                  // One broadcast notice per (request, recipient).
+                  && notificationId == request.resource.data.type + '_'
+                      + request.resource.data.requestId + '_'
+                      + request.resource.data.userId
+                  && get(/databases/$(database)/documents/users/$(request.resource.data.userId)).data.get('cityKey', '') is string
+                  && get(/databases/$(database)/documents/users/$(request.resource.data.userId)).data.cityKey != ''
+                  && get(/databases/$(database)/documents/users/$(request.resource.data.userId)).data.cityKey
+                      == get(/databases/$(database)/documents/requests/$(request.resource.data.requestId)).data.get('cityKey', ''))
+              || (request.resource.data.type == 'watch'
+                  && request.resource.data.get('requestOwnerId', null)
+                      == request.auth.uid
+                  && request.resource.data.get('requestId', null)
+                      is string
+                  && get(/databases/$(database)/documents/requests/$(request.resource.data.requestId)).data.ownerId
+                      == request.auth.uid
+                  && request.resource.data.userId is string
+                  && request.resource.data.watchId is string
+                  && exists(/databases/$(database)/documents/watches/$(request.resource.data.watchId))
+                  && get(/databases/$(database)/documents/watches/$(request.resource.data.watchId)).data.userId
+                      == request.resource.data.userId
+                  // One match notice per (watch, request).
+                  && notificationId == 'watch_'
+                      + request.resource.data.watchId + '_'
+                      + request.resource.data.requestId
+                  && get(/databases/$(database)/documents/requests/$(request.resource.data.requestId)).data.get('status', 'open') == 'open')
+              || (request.resource.data.type == 'announcement'
+                  && isAdmin()))));
+      // Only the recipient may mark notifications read — and only the
+      // `read` flag may change. The request owner keeps delete rights
+      // for cleanup but can no longer rewrite notification content.
+      allow update: if signedIn()
+          && resource.data.userId == request.auth.uid
+          && request.resource.data.diff(resource.data).affectedKeys()
+              .hasOnly(['read']);
+      allow delete: if signedIn()
+          && (resource.data.userId == request.auth.uid
+              || resource.data.requestOwnerId == request.auth.uid);
+    }
+
+    // ---- donor ratings (T2) ----------------------------------------------
+    // One rating per request per pledger (doc id requestId_donorUid).
+    // Created ONLY by the owner of a fulfilled request; readable by the
+    // rater and the rated donor.
+    match /ratings/{ratingId} {
+      allow read: if signedIn() && (
+          resource.data.requestOwnerId == request.auth.uid
+          || resource.data.donorUid == request.auth.uid);
+      allow create: if signedIn()
+          && request.resource.data.requestOwnerId == request.auth.uid
+          // Doc id is bound to the rated pair — arbitrary extra rating
+          // docs (same donor, junk ids) are rejected.
+          && ratingId == request.resource.data.requestId + '_'
+              + request.resource.data.donorUid
+          && request.resource.data.keys().hasOnly([
+              'requestId', 'requestOwnerId', 'donorUid', 'donorName',
+              'stars', 'comment', 'createdAt'])
+          && (!('donorName' in request.resource.data)
+              || (request.resource.data.donorName is string
+                  && request.resource.data.donorName.size() <= 100))
+          && (!('comment' in request.resource.data)
+              || request.resource.data.comment == null
+              || (request.resource.data.comment is string
+                  && request.resource.data.comment.size() <= 1000))
+          && request.resource.data.stars is int
+          && request.resource.data.stars >= 1
+          && request.resource.data.stars <= 5
+          && (!('createdAt' in request.resource.data)
+              || request.resource.data.createdAt is timestamp)
+          && get(/databases/$(database)/documents/requests/$(request.resource.data.requestId)).data.ownerId == request.auth.uid
+          && get(/databases/$(database)/documents/requests/$(request.resource.data.requestId)).data.status == 'fulfilled'
+          // The rated donor must have pledged on this request.
+          && request.resource.data.donorUid is string
+          && exists(/databases/$(database)/documents/requests/$(request.resource.data.requestId)/pledges/$(request.resource.data.donorUid));
+      // Account deletion: the rated donor may rewrite ONLY their display
+      // name — and only to the fixed 'Deleted user' value.
+      // The request owner may flip aggregateCounted once — paired with
+      // the donor ratingSum/ratingCount bump in the same batch, it makes
+      // each rating count toward the aggregate exactly once.
+      allow update: if signedIn() && (
+          (resource.data.donorUid == request.auth.uid
+              && request.resource.data.diff(resource.data).affectedKeys()
+                  .hasOnly(['donorName'])
+              && request.resource.data.donorName == 'Deleted user')
+          || (resource.data.requestOwnerId == request.auth.uid
+              && request.resource.data.diff(resource.data).affectedKeys()
+                  .hasOnly(['aggregateCounted'])
+              && resource.data.get('aggregateCounted', false) == false
+              && request.resource.data.aggregateCounted == true));
+      // The request owner may delete ratings when deleting their request.
+      allow delete: if signedIn()
+          && resource.data.requestOwnerId == request.auth.uid;
+    }
+
+    // ---- rating aggregate markers ----------------------------------------
+    // Single-use markers proving the donor's ratingSum/ratingCount was
+    // bumped for a given rating — makes the aggregate write exactly-once
+    // and retryable (the marker is deleted if the bump fails).
+    match /rating_marks/{markId} {
+      // Owner read: account deletion sweeps its own markers (the docs
+      // carry only uids/requestIds — no PII — but orphans should not
+      // outlive the account).
+      allow read: if signedIn()
+          && resource.data.ownerId == request.auth.uid;
+      allow create: if signedIn()
+          && request.resource.data.ownerId == request.auth.uid
+          && request.resource.data.keys().hasOnly([
+              'ownerId', 'requestId', 'donorUid', 'createdAt'])
+          && request.resource.data.requestId is string
+          && request.resource.data.requestId.size() <= 200
+          && request.resource.data.donorUid is string
+          && request.resource.data.donorUid.size() <= 100
+          && markId == request.resource.data.requestId + '_'
+              + request.resource.data.donorUid
+          && exists(/databases/$(database)/documents/ratings/$(markId));
+      allow update: if false;
+      // Owner may delete to release a failed bump for retry.
+      allow delete: if signedIn()
+          && resource.data.ownerId == request.auth.uid;
+    }
+
+    // ---- blood bank bookings (T4) ----------------------------------------
+    // Booking docs carry userName + bloodGroup + date — readable ONLY by
+    // the booker (myBookingStream filters userId==uid, which this rule
+    // can prove). Per-day demand counts come from booking_counts below
+    // so strangers never need list access to bookings.
+    match /bookings/{bookingId} {
+      // `!exists` mirrors the donations/blocks pattern: book()'s
+      // idempotency tx.get runs BEFORE the doc exists — without it the
+      // read itself is denied and no booking can ever be created.
+      allow read: if signedIn() && (
+          !exists(/databases/$(database)/documents/bookings/$(bookingId))
+          || resource.data.userId == request.auth.uid);
+      allow create: if signedIn()
+          && request.resource.data.userId == request.auth.uid
+          && request.resource.data.keys().hasOnly([
+              'bankId', 'bankName', 'governorate', 'userId', 'userName',
+              'bloodGroup', 'date', 'slot', 'createdAt'])
+          && request.resource.data.bankId is string
+          && request.resource.data.bankId.size() <= 100
+          && (!('bankName' in request.resource.data)
+              || (request.resource.data.bankName is string
+                  && request.resource.data.bankName.size() <= 200))
+          && (!('userName' in request.resource.data)
+              || (request.resource.data.userName is string
+                  && request.resource.data.userName.size() <= 100))
+          && (!('governorate' in request.resource.data)
+              || request.resource.data.governorate == null
+              || (request.resource.data.governorate is string
+                  && request.resource.data.governorate.size() <= 100))
+          && (!('bloodGroup' in request.resource.data)
+              || request.resource.data.bloodGroup == null
+              || (request.resource.data.bloodGroup is string
+                  && request.resource.data.bloodGroup.size() <= 10))
+          && (!('date' in request.resource.data)
+              || (request.resource.data.date is string
+                  && request.resource.data.date.size() <= 20))
+          && (!('slot' in request.resource.data)
+              || (request.resource.data.slot is string
+                  && request.resource.data.slot.size() <= 50));
+      allow update: if false;
+      allow delete: if signedIn()
+          && resource.data.userId == request.auth.uid;
+    }
+
+    // Per-bank-per-day booking counters ({bankId}_{dateKey}). Readable by
+    // any signed-in user (it's just a demand number). Written ONLY inside
+    // the same transaction/batch as the booking create/delete it mirrors —
+    // rules can't pair them, so writes are bounded to sane counts; a
+    // spoofed count only skews the "X bookings this day" hint.
+    match /booking_counts/{countId} {
+      allow read: if signedIn();
+      allow create, update: if signedIn()
+          && request.resource.data.keys().hasOnly([
+              'bankId', 'date', 'count', 'updatedAt'])
+          && request.resource.data.count is int
+          && request.resource.data.count >= 0
+          && request.resource.data.count <= 10000
+          && (!('bankId' in request.resource.data)
+              || (request.resource.data.bankId is string
+                  && request.resource.data.bankId.size() <= 100))
+          && (!('date' in request.resource.data)
+              || (request.resource.data.date is string
+                  && request.resource.data.date.size() <= 20));
+      allow delete: if false;
+    }
+
+    // ---- donor health logs (T6) -------------------------------------------
+    // Optional post-donation notes (hemoglobin / blood pressure). Only the
+    // donor reads/writes their own entries.
+    match /health_logs/{logId} {
+      // !exists branch: forDonationStream listens on a doc that does
+      // not exist until the first log — without it every donation card
+      // without a log got a permission-denied stream error.
+      allow read: if signedIn() && (
+          !exists(/databases/$(database)/documents/health_logs/$(logId))
+          || resource.data.userId == request.auth.uid);
+      // Field allowlist + type checks: only the health-note fields the
+      // app writes, with sane numeric ranges.
+      allow create: if signedIn()
+          && request.resource.data.userId == request.auth.uid
+          // Doc id is bound to {uid}_{requestId} — the client's
+          // deterministic id. Without it a squatter can pre-create
+          // health_logs/{victimUid}_{requestId} and permanently break
+          // the victim's health-log write for that donation.
+          && request.resource.data.requestId is string
+          && logId == request.resource.data.userId + '_'
+              + request.resource.data.requestId
+          && request.resource.data.keys().hasOnly([
+              'userId', 'requestId', 'hemoglobin', 'systolic',
+              'diastolic', 'loggedAt'])
+          && (!('hemoglobin' in request.resource.data)
+              || request.resource.data.hemoglobin == null
+              || (request.resource.data.hemoglobin is number
+                  && request.resource.data.hemoglobin > 0
+                  && request.resource.data.hemoglobin < 30))
+          && (!('systolic' in request.resource.data)
+              || request.resource.data.systolic == null
+              || (request.resource.data.systolic is int
+                  && request.resource.data.systolic > 40
+                  && request.resource.data.systolic < 300))
+          && (!('diastolic' in request.resource.data)
+              || request.resource.data.diastolic == null
+              || (request.resource.data.diastolic is int
+                  && request.resource.data.diastolic > 20
+                  && request.resource.data.diastolic < 200))
+          && (!('loggedAt' in request.resource.data)
+              || request.resource.data.loggedAt == null
+              || request.resource.data.loggedAt is timestamp)
+          && (!('requestId' in request.resource.data)
+              || request.resource.data.requestId == null
+              || (request.resource.data.requestId is string
+                  && request.resource.data.requestId.size() <= 100));
+      // Update must keep the SAME owner — otherwise an attacker could
+      // rewrite userId to themselves and then read the victim's logs.
+      // Same field allowlist applies so updates can't smuggle junk keys.
+      allow update: if signedIn()
+          && resource.data.userId == request.auth.uid
+          && request.resource.data.userId == resource.data.userId
+          && resource.data.requestId is string
+          && logId == resource.data.userId + '_'
+              + resource.data.requestId
+          && request.resource.data.keys().hasOnly([
+              'userId', 'requestId', 'hemoglobin', 'systolic',
+              'diastolic', 'loggedAt'])
+          // Same numeric ranges as create — updates used to bypass them.
+          && (!('hemoglobin' in request.resource.data)
+              || request.resource.data.hemoglobin == null
+              || (request.resource.data.hemoglobin is number
+                  && request.resource.data.hemoglobin > 0
+                  && request.resource.data.hemoglobin < 30))
+          && (!('systolic' in request.resource.data)
+              || request.resource.data.systolic == null
+              || (request.resource.data.systolic is int
+                  && request.resource.data.systolic > 40
+                  && request.resource.data.systolic < 300))
+          && (!('diastolic' in request.resource.data)
+              || request.resource.data.diastolic == null
+              || (request.resource.data.diastolic is int
+                  && request.resource.data.diastolic > 20
+                  && request.resource.data.diastolic < 200))
+          && (!('loggedAt' in request.resource.data)
+              || request.resource.data.loggedAt == null
+              || request.resource.data.loggedAt is timestamp)
+          && (!('requestId' in request.resource.data)
+              || request.resource.data.requestId == null
+              || (request.resource.data.requestId is string
+                  && request.resource.data.requestId.size() <= 100));
+      allow delete: if signedIn()
+          && resource.data.userId == request.auth.uid;
+    }
+
+    // ---- user blocks + reports (T7) ---------------------------------------
+    // Directional block docs ({blockerUid}_{blockedUid}); participants of
+    // a pair can read either direction (the chat screen checks both),
+    // only the blocker writes/deletes. Reports are create-only, readable
+    // by the reporter — moderation happens outside the app.
+    match /blocks/{blockId} {
+      // `!exists` mirrors the conversations get rule: a single-doc read
+      // of a missing block must succeed (returns "no block") instead of
+      // a permission error.
+      allow read: if signedIn() && (
+          !exists(/databases/$(database)/documents/blocks/$(blockId))
+          || resource.data.blockerId == request.auth.uid
+          || resource.data.blockedId == request.auth.uid);
+      allow create: if signedIn()
+          && blockId == request.resource.data.blockerId
+              + '_' + request.resource.data.blockedId
+          && request.resource.data.blockerId == request.auth.uid
+          && request.resource.data.blockedId is string
+          && request.resource.data.blockedId != request.auth.uid
+          // Field allowlist — junk keys can't be smuggled onto block docs.
+          && request.resource.data.keys().hasOnly([
+              'blockerId', 'blockedId', 'blockedName', 'createdAt'])
+          // The blocked user must actually exist — junk block docs
+          // (typo'd/ fabricated uids) are rejected.
+          && exists(/databases/$(database)/documents/users/$(request.resource.data.blockedId))
+          && (!('blockedName' in request.resource.data)
+              || request.resource.data.blockedName == null
+              || (request.resource.data.blockedName is string
+                  && request.resource.data.blockedName.size() <= 100));
+      allow update: if false;
+      allow delete: if signedIn()
+          && resource.data.blockerId == request.auth.uid;
+    }
+    match /reports/{reportId} {
+      allow read: if signedIn()
+          && resource.data.reporterId == request.auth.uid;
+      // Field allowlist + caps — reports are create-only and were
+      // previously unrestricted (junk/offensive payloads, ~1 MiB docs).
+      allow create: if signedIn()
+          && request.resource.data.reporterId == request.auth.uid
+          && request.resource.data.keys().hasOnly([
+              'reporterId', 'reportedId', 'reportedName',
+              'conversationId', 'requestId', 'reason', 'details',
+              'createdAt'])
+          && request.resource.data.reportedId is string
+          && request.resource.data.reportedId.size() <= 100
+          && request.resource.data.reportedId != request.auth.uid
+          && (!('reportedName' in request.resource.data)
+              || request.resource.data.reportedName == null
+              || (request.resource.data.reportedName is string
+                  && request.resource.data.reportedName.size() <= 100))
+          && (!('reason' in request.resource.data)
+              || request.resource.data.reason == null
+              || (request.resource.data.reason is string
+                  && request.resource.data.reason.size() <= 50))
+          && (!('details' in request.resource.data)
+              || request.resource.data.details == null
+              || (request.resource.data.details is string
+                  && request.resource.data.details.size() <= 2000))
+          && (!('conversationId' in request.resource.data)
+              || request.resource.data.conversationId == null
+              || (request.resource.data.conversationId is string
+                  && request.resource.data.conversationId.size() <= 200))
+          && (!('requestId' in request.resource.data)
+              || request.resource.data.requestId == null
+              || (request.resource.data.requestId is string
+                  && request.resource.data.requestId.size() <= 100))
+          // Relation checks: a report may only reference entities that
+          // actually exist — otherwise anyone could file reports against
+          // fabricated users/conversations/requests.
+          && exists(/databases/$(database)/documents/users/$(request.resource.data.reportedId))
+          && (!('conversationId' in request.resource.data)
+              || request.resource.data.conversationId == null
+              || exists(/databases/$(database)/documents/conversations/$(request.resource.data.conversationId)))
+          && (!('requestId' in request.resource.data)
+              || request.resource.data.requestId == null
+              || exists(/databases/$(database)/documents/requests/$(request.resource.data.requestId)));
+      allow update, delete: if false;
+    }
+
+    // ---- pledge index -----------------------------------------------------
+    // Mirror of each user's pledges ({requestId}_{uid}) so "My pledges"
+    // can list them without scanning subcollections. Owner-only; create
+    // requires a real pledge doc to exist (written by PledgeService
+    // right after the pledge commits).
+    match /pledge_index/{entryId} {
+      allow read: if signedIn()
+          && resource.data.userId == request.auth.uid;
+      allow create: if signedIn()
+          && request.resource.data.userId == request.auth.uid
+          && request.resource.data.requestId is string
+          && request.resource.data.keys().hasOnly([
+              'userId', 'requestId', 'createdAt'])
+          && entryId == request.resource.data.requestId + '_'
+              + request.auth.uid
+          && exists(/databases/$(database)/documents/requests/$(request.resource.data.requestId)/pledges/$(request.auth.uid));
+      // The client only ever re-sets the same three fields (idempotent
+      // repair) — pin them so an update can't rewrite requestId/userId.
+      allow update: if signedIn()
+          && resource.data.userId == request.auth.uid
+          && request.resource.data.userId == resource.data.userId
+          && request.resource.data.requestId == resource.data.requestId
+          && request.resource.data.diff(resource.data).affectedKeys()
+              .hasOnly(['createdAt']);
+      // The request owner may also remove index entries when deleting
+      // their request (verified against the referenced request doc).
+      allow delete: if signedIn() && (
+          resource.data.userId == request.auth.uid
+          || (resource.data.requestId is string
+              && get(/databases/$(database)/documents/requests/$(resource.data.requestId)).data.ownerId == request.auth.uid));
+    }
+
+    // ---- pledge cancel tombstones -----------------------------------------
+    // Single-use markers for the pledgedUnits -1 rule (see
+    // pledgeCountUpdate). The pledger creates one BEFORE deleting their
+    // pledge; the decrement + tombstone delete commit in a later batch,
+    // so exists() sees it exactly once. It cannot be recreated afterwards
+    // because creation requires the pledge doc to still exist.
+    match /pledge_cancels/{cancelId} {
+      // Owner read: the client sweeps its own tombstones at startup to
+      // repair pledgedUnits decrements lost to a mid-cancel crash.
+      // `!exists` mirrors the donations/blocks pattern: a get() on a
+      // NOT-YET-EXISTING tombstone (the normal first-cancel path)
+      // evaluates resource==null, so an owner-data check denies the
+      // read itself and cancelPledge fails before it can ever create
+      // the marker.
+      allow read: if signedIn() && (
+          !exists(/databases/$(database)/documents/pledge_cancels/$(cancelId))
+          || resource.data.userId == request.auth.uid);
+      allow create: if signedIn()
+          && request.resource.data.userId == request.auth.uid
+          && request.resource.data.requestId is string
+          && request.resource.data.keys().hasOnly([
+              'userId', 'requestId', 'counted', 'createdAt'])
+          && request.resource.data.counted is bool
+          // The flag must reflect reality: counted:true is only valid
+          // when the pledge is effectively counted (countedAt stamped,
+          // or a legacy pledge past the +1 window) — a forged
+          // counted:false on an already-counted pledge would suppress
+          // the owed -1 and inflate pledgedUnits permanently.
+          && request.resource.data.counted
+              == pledgeEffectivelyCounted(request.resource.data.requestId)
+          && cancelId == request.resource.data.requestId + '_'
+              + request.auth.uid
+          && exists(/databases/$(database)/documents/requests/$(request.resource.data.requestId)/pledges/$(request.auth.uid));
+      allow update: if false;
+      allow delete: if signedIn() && (
+          resource.data.userId == request.auth.uid
+          // Request owner cleanup when deleting their request.
+          || (resource.data.requestId is string
+              && get(/databases/$(database)/documents/requests/$(resource.data.requestId)).data.ownerId == request.auth.uid));
+    }
+
+    // ---- pledge count markers ---------------------------------------------
+    // Single-use markers for the pledgedUnits +1 rule (see
+    // pledgeCountUpdate). The pledger creates one AFTER their pledge
+    // commits but BEFORE the counter batch; the batch stamps countedAt,
+    // increments pledgedUnits AND deletes the marker atomically. Rules
+    // evaluate against committed state, so exists() sees the marker for
+    // the +1 while the same-batch delete makes it unusable afterwards —
+    // and creation requires countedAt==null, so it can never be revived
+    // once the pledge is counted. This closes the replay hole where a
+    // modified client could +1 repeatedly without stamping countedAt.
+    match /pledge_counts/{countId} {
+      // Read stays closed to the public, but the pledger and the request
+      // owner may read markers for cleanup sweeps (account/request
+      // deletion fallbacks query by requestId/userId).
+      allow read: if signedIn() && (
+          resource.data.userId == request.auth.uid
+          || (resource.data.requestId is string
+              && get(/databases/$(database)/documents/requests/$(resource.data.requestId)).data.ownerId == request.auth.uid));
+      allow create: if signedIn()
+          && request.resource.data.userId == request.auth.uid
+          && request.resource.data.requestId is string
+          && countId == request.resource.data.requestId + '_'
+              + request.auth.uid
+          && request.resource.data.keys().hasOnly([
+              'requestId', 'userId', 'createdAt'])
+          && exists(/databases/$(database)/documents/requests/$(request.resource.data.requestId)/pledges/$(request.auth.uid))
+          && get(/databases/$(database)/documents/requests/$(request.resource.data.requestId)/pledges/$(request.auth.uid)).data.get('countedAt', null) == null;
+      allow update: if false;
+      // Request owner may also remove markers when deleting their
+      // request (verified against the referenced request doc) — same
+      // pattern as pledge_index/pledge_cancels.
+      allow delete: if signedIn() && (
+          resource.data.userId == request.auth.uid
+          || (resource.data.requestId is string
+              && get(/databases/$(database)/documents/requests/$(resource.data.requestId)).data.ownerId == request.auth.uid));
+    }
+
+    // ---- watches (saved searches) -----------------------------------------
+    // Readable by every signed-in user so request creators can find
+    // matches; each user may only write their own docs (userId check).
+    match /watches/{watchId} {
+      allow read: if signedIn();
+      // Key allowlist + caps — watch docs are readable by every
+      // signed-in user (match lookups), so junk fields are rejected.
+      allow create: if signedIn()
+          && request.resource.data.userId == request.auth.uid
+          && request.resource.data.keys().hasOnly([
+              'userId', 'bloodGroup', 'governorate', 'urgentOnly',
+              'createdAt'])
+          && (!('bloodGroup' in request.resource.data)
+              || (request.resource.data.bloodGroup is string
+                  && request.resource.data.bloodGroup.size() <= 10))
+          && (!('governorate' in request.resource.data)
+              || request.resource.data.governorate == null
+              || (request.resource.data.governorate is string
+                  && request.resource.data.governorate.size() <= 100))
+          && (!('urgentOnly' in request.resource.data)
+              || request.resource.data.urgentOnly is bool);
+      // 'createdAt' is allowed to refresh: two racing addWatch calls on
+      // the deterministic doc id land here as an update, and without it
+      // the second call was PERMISSION_DENIED (false failure).
+      allow update: if signedIn()
+          && resource.data.userId == request.auth.uid
+          && request.resource.data.diff(resource.data).affectedKeys()
+              .hasOnly(['bloodGroup', 'governorate', 'urgentOnly',
+                  'createdAt']);
+      allow delete: if signedIn()
+          && resource.data.userId == request.auth.uid;
+    }
+
+    // ---- leaderboard ------------------------------------------------------
+    // Monthly donor counts. Readable by every signed-in user (names +
+    // counts are public by design; opt-out is the showOnLeaderboard
+    // flag). Written ONLY by the fulfiller of a request on which the
+    // donor actually pledged — verified via the pledges subcollection.
+    match /leaderboard/{entryId} {
+      allow read: if signedIn();
+      allow create: if signedIn()
+          && request.resource.data.keys().hasOnly([
+              'uid', 'name', 'month', 'count', 'showOnLeaderboard',
+              'requestId', 'markedByUid', 'updatedAt'])
+          && request.resource.data.markedByUid == request.auth.uid
+          && request.resource.data.uid is string
+          && request.resource.data.count == 1
+          && request.resource.data.requestId is string
+          && request.resource.data.month is string
+          // entryId is bound to uid_month — duplicate docs for the same
+          // donor+month (leaderboard spam) are impossible.
+          && entryId == request.resource.data.uid + '_'
+              + request.resource.data.month
+          && request.resource.data.month.matches('^[0-9]{6}$')
+          && (!('name' in request.resource.data)
+              || (request.resource.data.name is string
+                  && request.resource.data.name.size() <= 100))
+          && get(/databases/$(database)/documents/requests/$(request.resource.data.requestId)).data.status == 'fulfilled'
+          && get(/databases/$(database)/documents/requests/$(request.resource.data.requestId)).data.ownerId == request.auth.uid
+          && exists(/databases/$(database)/documents/requests/$(request.resource.data.requestId)/pledges/$(request.resource.data.uid))
+          // Exactly-once: same aggregateCounted guard as the donors
+          // doc branches — the flag flips in the same tx as this write.
+          && get(/databases/$(database)/documents/users/$(request.resource.data.uid)/donations/$(request.resource.data.requestId)).data.get('aggregateCounted', false) != true;
+      // Increments may only touch the counter + display snapshot fields,
+      // always +1, always backed by a fulfilled request the caller owns
+      // on which [uid] actually pledged.
+      allow update: if signedIn() && (
+          (request.resource.data.diff(resource.data).affectedKeys()
+                  .hasOnly(['count', 'updatedAt', 'name',
+                      'showOnLeaderboard', 'requestId', 'markedByUid',
+                      'month', 'uid'])
+              && request.resource.data.markedByUid == request.auth.uid
+              && request.resource.data.uid == resource.data.uid
+              && request.resource.data.month == resource.data.month
+              && request.resource.data.count is int
+              && request.resource.data.count
+                  == resource.data.get('count', 0) + 1
+              && request.resource.data.count <= 10000
+              && (!request.resource.data.diff(resource.data).affectedKeys()
+                      .hasAny(['name'])
+                  || request.resource.data.name == null
+                  || (request.resource.data.name is string
+                      && request.resource.data.name.size() <= 100))
+              && (!request.resource.data.diff(resource.data).affectedKeys()
+                      .hasAny(['showOnLeaderboard'])
+                  || request.resource.data.showOnLeaderboard is bool)
+              && (!request.resource.data.diff(resource.data).affectedKeys()
+                      .hasAny(['uid'])
+                  || (request.resource.data.uid is string
+                      && request.resource.data.uid.size() <= 100))
+              && (!request.resource.data.diff(resource.data).affectedKeys()
+                      .hasAny(['month'])
+                  || (request.resource.data.month is string
+                      && request.resource.data.month
+                          .matches('^[0-9]{6}$')))
+              && request.resource.data.requestId is string
+              // Anti-replay: the same request cannot bump the counter
+              // twice — each +1 must cite a different requestId.
+              && request.resource.data.requestId
+                  != resource.data.get('requestId', '')
+              && get(/databases/$(database)/documents/requests/$(request.resource.data.requestId)).data.status == 'fulfilled'
+              && get(/databases/$(database)/documents/requests/$(request.resource.data.requestId)).data.ownerId == request.auth.uid
+              && exists(/databases/$(database)/documents/requests/$(request.resource.data.requestId)/pledges/$(request.resource.data.uid))
+              && get(/databases/$(database)/documents/users/$(request.resource.data.uid)/donations/$(request.resource.data.requestId)).data.get('aggregateCounted', false) != true)
+          // Account deletion: the donor may rewrite ONLY their display
+          // name — and only to the fixed 'Deleted user' value.
+          || (resource.data.uid == request.auth.uid
+              && request.resource.data.diff(resource.data).affectedKeys()
+                  .hasOnly(['name'])
+              && request.resource.data.name == 'Deleted user'));
+      allow delete: if false;
+    }
+
+    // ---- thank-yous -------------------------------------------------------
+    // Notes left by a request owner for a pledger on a fulfilled request.
+    // Readable by everyone; created only by the owner of a fulfilled
+    // request (verified against the request doc).
+    match /thank_yous/{thankId} {
+      allow read: if signedIn();
+      allow create: if signedIn()
+          && request.resource.data.ownerId == request.auth.uid
+          && request.resource.data.keys().hasOnly([
+              'requestId', 'requestTitle', 'donorUid', 'donorName',
+              'donorAvatarUrl', 'message', 'ownerId', 'createdAt'])
+          // Doc id is bound to the (request, donor) pair — junk-id docs
+          // can't bypass the one-note-per-donor invariant.
+          && thankId == request.resource.data.requestId + '_'
+              + request.resource.data.donorUid
+          && (!('requestTitle' in request.resource.data)
+              || (request.resource.data.requestTitle is string
+                  && request.resource.data.requestTitle.size() <= 200))
+          && (!('donorName' in request.resource.data)
+              || (request.resource.data.donorName is string
+                  && request.resource.data.donorName.size() <= 100))
+          && (!('donorAvatarUrl' in request.resource.data)
+              || request.resource.data.donorAvatarUrl == null
+              || (request.resource.data.donorAvatarUrl is string
+                  && request.resource.data.donorAvatarUrl.size() <= 500000))
+          && request.resource.data.message is string
+          && request.resource.data.message.size() > 0
+          && request.resource.data.message.size() <= 1000
+          && (!('createdAt' in request.resource.data)
+              || request.resource.data.createdAt is timestamp)
+          && get(/databases/$(database)/documents/requests/$(request.resource.data.requestId)).data.ownerId == request.auth.uid
+          && get(/databases/$(database)/documents/requests/$(request.resource.data.requestId)).data.status == 'fulfilled'
+          // Thank-yous may only target a real pledger on that request.
+          && request.resource.data.donorUid is string
+          && exists(/databases/$(database)/documents/requests/$(request.resource.data.requestId)/pledges/$(request.resource.data.donorUid));
+      // Account deletion: the thanked donor may rewrite ONLY their display
+      // name — and only to the fixed 'Deleted user' value; message and
+      // every other field stay immutable.
+      // The request owner may edit the note's message text only — every
+      // other field (requestId, donorUid, ownerId, createdAt...) is
+      // pinned by the diff check so the note can't be re-targeted.
+      allow update: if signedIn() && (
+          (resource.data.donorUid == request.auth.uid
+              && request.resource.data.diff(resource.data).affectedKeys()
+                  .hasOnly(['donorName'])
+              && request.resource.data.donorName == 'Deleted user')
+          || (resource.data.ownerId == request.auth.uid
+              && request.resource.data.diff(resource.data).affectedKeys()
+                  .hasOnly(['message'])
+              && request.resource.data.message is string
+              && request.resource.data.message.size() > 0
+              && request.resource.data.message.size() <= 1000));
+      // The request owner may delete thank-yous when deleting their request.
+      allow delete: if signedIn()
+          && resource.data.ownerId == request.auth.uid;
+    }
+
+    // ---- announcements + health tips (read-only content) ------------------
+    match /announcements/{docId} {
+      allow read: if signedIn();
+      // Only admins (users.isAdmin == true, set in the console) may
+      // post/edit; deletes are admin-only too. Free-text fields are
+      // size-capped. request.resource is absent on delete, so the caps
+      // live only on create/update.
+      allow create, update: if isAdmin()
+          // Key allowlist — the app only ever writes these five fields;
+          // an admin-UID compromise couldn't smuggle extra keys.
+          && request.resource.data.keys().hasOnly([
+              'title', 'body', 'titleAr', 'bodyAr', 'createdAt'])
+          && (!('title' in request.resource.data)
+              || (request.resource.data.title is string
+                  && request.resource.data.title.size() <= 200))
+          && (!('body' in request.resource.data)
+              || (request.resource.data.body is string
+                  && request.resource.data.body.size() <= 5000))
+          && (!('titleAr' in request.resource.data)
+              || (request.resource.data.titleAr is string
+                  && request.resource.data.titleAr.size() <= 200))
+          && (!('bodyAr' in request.resource.data)
+              || (request.resource.data.bodyAr is string
+                  && request.resource.data.bodyAr.size() <= 5000));
+      allow delete: if isAdmin();
+    }
+    match /health_tips/{docId} {
+      allow read: if signedIn();
+      allow write: if false;
+    }
+
+    // ---- volunteers -------------------------------------------------------
+    // Public sign-up list: anyone signed in can read names/roles; entries
+    // are immutable afterwards. `mobile` is NEVER stored on the public
+    // doc — it lives in the owner-only private subcollection.
+    match /volunteers/{volunteerId} {
+      allow read: if signedIn();
+      // Doc id is bound to the owner — one volunteer entry per user.
+      // Without this, anyone could mint unlimited public-list entries
+      // under random ids (update/delete are denied, so the spam is
+      // permanent).
+      allow create: if signedIn()
+          && volunteerId == request.auth.uid
+          && request.resource.data.ownerId == request.auth.uid
+          // Field allowlist: PII (mobile/email) must never land on the
+          // public volunteer doc — it belongs in the private subcollection.
+          && request.resource.data.keys().hasOnly([
+              'name', 'city', 'country', 'bloodGroup', 'notes',
+              'ownerId', 'createdAt'])
+          && (!('name' in request.resource.data)
+              || (request.resource.data.name is string
+                  && request.resource.data.name.size() <= 100))
+          && (!('city' in request.resource.data)
+              || (request.resource.data.city is string
+                  && request.resource.data.city.size() <= 100))
+          && (!('country' in request.resource.data)
+              || (request.resource.data.country is string
+                  && request.resource.data.country.size() <= 100))
+          && (!('bloodGroup' in request.resource.data)
+              || (request.resource.data.bloodGroup is string
+                  && request.resource.data.bloodGroup.size() <= 10))
+          && (!('notes' in request.resource.data)
+              || (request.resource.data.notes is string
+                  && request.resource.data.notes.size() <= 1000));
+      match /private/{docId} {
+        // Only the 'contact' doc exists — an arbitrary docId used to
+        // let the owner stash unbounded extra private subdocs.
+        allow read: if signedIn() && docId == 'contact'
+            && get(/databases/$(database)/documents/volunteers/$(volunteerId)).data.ownerId == request.auth.uid;
+        allow create: if signedIn() && docId == 'contact'
+            && request.resource.data.keys().hasOnly([
+                'mobile', 'email', 'ownerId'])
+            && request.resource.data.ownerId == request.auth.uid
+            // Same type/size caps as the update branch — an
+            // uncapped create let the owner stash oversized junk.
+            && (!('mobile' in request.resource.data)
+                || request.resource.data.mobile == null
+                || (request.resource.data.mobile is string
+                    && request.resource.data.mobile.size() <= 30))
+            && (!('email' in request.resource.data)
+                || request.resource.data.email == null
+                || (request.resource.data.email is string
+                    && request.resource.data.email.size() <= 200))
+            && get(/databases/$(database)/documents/volunteers/$(volunteerId)).data.ownerId == request.auth.uid;
+        // Re-signup rewrites mobile/email — an existing private doc
+        // made that an UPDATE which used to be denied outright, so a
+        // second sign-up always failed and contact info could never
+        // change. Owner may update the same three keys with caps.
+        allow update: if signedIn() && docId == 'contact'
+            && resource.data.ownerId == request.auth.uid
+            && request.resource.data.ownerId == resource.data.ownerId
+            && request.resource.data.keys().hasOnly([
+                'mobile', 'email', 'ownerId'])
+            && (!('mobile' in request.resource.data)
+                || request.resource.data.mobile == null
+                || (request.resource.data.mobile is string
+                    && request.resource.data.mobile.size() <= 30))
+            && (!('email' in request.resource.data)
+                || request.resource.data.email == null
+                || (request.resource.data.email is string
+                    && request.resource.data.email.size() <= 200));
+        // Owner may delete (account-deletion fallback path purges
+        // contact PII client-side when the server endpoint is down).
+        allow delete: if signedIn() && docId == 'contact'
+            && resource.data.ownerId == request.auth.uid;
+      }
+      // Re-signup uses set(merge:true) — an existing doc makes that an
+      // UPDATE. Allow the owner to refresh display fields (never
+      // ownerId/createdAt, same caps as create) so a second sign-up
+      // isn't a guaranteed permission-denied.
+      allow update: if signedIn()
+          && resource.data.ownerId == request.auth.uid
+          && request.resource.data.ownerId == resource.data.ownerId
+          && request.resource.data.diff(resource.data).affectedKeys()
+              .hasOnly(['name', 'city', 'country', 'bloodGroup',
+                  'notes', 'createdAt'])
+          && (!request.resource.data.diff(resource.data).affectedKeys()
+                  .hasAny(['name'])
+              || (request.resource.data.name is string
+                  && request.resource.data.name.size() <= 100))
+          && (!request.resource.data.diff(resource.data).affectedKeys()
+                  .hasAny(['city'])
+              || (request.resource.data.get('city', null) == null
+                  || (request.resource.data.city is string
+                      && request.resource.data.city.size() <= 100)))
+          && (!request.resource.data.diff(resource.data).affectedKeys()
+                  .hasAny(['country'])
+              || (request.resource.data.get('country', null) == null
+                  || (request.resource.data.country is string
+                      && request.resource.data.country.size() <= 100)))
+          && (!request.resource.data.diff(resource.data).affectedKeys()
+                  .hasAny(['bloodGroup'])
+              || (request.resource.data.get('bloodGroup', null) == null
+                  || (request.resource.data.bloodGroup is string
+                      && request.resource.data.bloodGroup.size() <= 10)))
+          && (!request.resource.data.diff(resource.data).affectedKeys()
+                  .hasAny(['notes'])
+              || (request.resource.data.get('notes', null) == null
+                  || (request.resource.data.notes is string
+                      && request.resource.data.notes.size() <= 1000)));
+      // Owner delete: account deletion needs to purge the public entry
+      // (name/city are personal data) when the server endpoint is
+      // unavailable — the doc id is bound to the owner anyway.
+      allow delete: if signedIn()
+          && resource.data.ownerId == request.auth.uid;
+    }
+
+    // ---- own-message escape hatch ----------------------------------------
+    // collectionGroup('messages') queries cannot prove per-parent
+    // participation, so the conversations-scoped rules above reject them.
+    // This recursive match grants read/delete ONLY on messages the caller
+    // sent — enough for account deletion to purge a user's own messages
+    // everywhere without exposing anyone else's.
+    match /{path=**}/messages/{messageId} {
+      allow read, delete: if signedIn()
+          && resource.data.senderId == request.auth.uid;
+    }
+
+    // ---- internal settings -------------------------------------------------
+    // Seed markers are written ONLY by admin tooling (Admin SDK bypasses
+    // rules); the app never writes them. Read stays open for diagnostics.
+    match /settings/{docId} {
+      allow read: if signedIn()
+          && (docId == 'seeded' || docId == 'volunteers_seeded');
+      allow write: if isAdmin()
+          && (docId == 'seeded' || docId == 'volunteers_seeded');
+    }
+
+    // Default deny for anything else.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
